@@ -1,8 +1,10 @@
+pub mod data_hub;
 pub mod dataset;
 pub mod factory;
 pub mod model;
 pub mod pair;
 pub mod providers;
+pub mod research_web;
 pub mod researcher;
 pub mod rng;
 pub mod roster;

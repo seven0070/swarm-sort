@@ -3,10 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use swarm_sort::data_hub::{
+    auto_discover_and_fetch_dataset, fetch_hf_dataset_to_local, DatasetDownloadKind, FetchedDataset,
+};
 use swarm_sort::dataset::{Dataset, TaskKind, TextCorpus};
 use swarm_sort::factory::{FactoryLang, SwarmFactoryEngine};
 use swarm_sort::model::{ModelFamily, NeuralModel};
 use swarm_sort::providers::{load_dotenv_if_present, ProviderPool};
+use swarm_sort::research_web::{run_live_research, ResearchDossier};
 use swarm_sort::researcher::WorkKind;
 use swarm_sort::rng::Rng;
 use swarm_sort::roster::RosterMode;
@@ -19,14 +23,21 @@ enum CommandMode {
     Predict,
     Generate,
     Factory,
+    Research,
+    FetchData,
     Probe,
 }
 
 struct CliArgs {
     mode: CommandMode,
-    // Build / Factory options
+    // Build / Factory / Research options
     request: Option<String>,
     data_path: Option<String>,
+    hf_dataset: Option<String>,
+    data_kind: Option<DatasetDownloadKind>,
+    auto_data: bool,
+    live_research: bool,
+    max_rows: usize,
     task: Option<TaskKind>,
     backend: BuildBackend,
     arch: RequestedArch,
@@ -75,6 +86,14 @@ fn parse_args() -> Result<CliArgs, String> {
                 mode = CommandMode::Factory;
                 i = 1;
             }
+            "research" => {
+                mode = CommandMode::Research;
+                i = 1;
+            }
+            "fetch-data" | "data" => {
+                mode = CommandMode::FetchData;
+                i = 1;
+            }
             "probe" => {
                 mode = CommandMode::Probe;
                 i = 1;
@@ -89,6 +108,11 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let mut request: Option<String> = None;
     let mut data_path: Option<String> = None;
+    let mut hf_dataset: Option<String> = None;
+    let mut data_kind: Option<DatasetDownloadKind> = None;
+    let mut auto_data = false;
+    let mut live_research = false;
+    let mut max_rows = 200usize;
     let mut task: Option<TaskKind> = None;
     let mut backend = BuildBackend::Auto;
     let mut arch = RequestedArch::Auto;
@@ -127,6 +151,22 @@ fn parse_args() -> Result<CliArgs, String> {
             "--data" => {
                 i += 1;
                 data_path = Some(raw_args.get(i).ok_or("--data requires a file path")?.clone());
+            }
+            "--hf-dataset" => {
+                i += 1;
+                hf_dataset = Some(raw_args.get(i).ok_or("--hf-dataset requires owner/name")?.clone());
+            }
+            "--kind" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--kind requires tabular|text")?;
+                data_kind = Some(DatasetDownloadKind::from_str(v)?);
+            }
+            "--auto-data" => auto_data = true,
+            "--live-research" => live_research = true,
+            "--max-rows" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--max-rows requires a number")?;
+                max_rows = v.parse::<usize>().map_err(|_| format!("invalid --max-rows '{v}'"))?;
             }
             "--task" => {
                 i += 1;
@@ -248,6 +288,11 @@ fn parse_args() -> Result<CliArgs, String> {
         mode,
         request,
         data_path,
+        hf_dataset,
+        data_kind,
+        auto_data,
+        live_research,
+        max_rows,
         task,
         backend,
         arch,
@@ -275,20 +320,29 @@ fn parse_args() -> Result<CliArgs, String> {
 
 fn print_help() {
     println!(
-        "swarm-sort v0.3 — Request-Driven AI Model Builder & Code-Synthesizing Swarm Sort (Rust)\n\
+        "swarm-sort v0.4 — Live-Researched AI Model Builder & Code-Synthesizing Swarm Sort (Rust)\n\
          \n\
          SUBCOMMANDS:\n\
-           build       Plan & build a whole AI model from --request / --data / --arch (default)\n\
+           build       Plan & build a whole AI model from --request / --data / --auto-data (default)\n\
+           research    Run Live World Research Stage (arXiv + Hugging Face + GitHub + argon distillation)\n\
+           fetch-data  Discover or download a public Hugging Face dataset with Tier-0 schema validation\n\
            predict     Run live inference on an exported MLP / MoE / Conv1d model JSON\n\
            generate    Generate text autoregressively from an exported Transformer LM JSON\n\
            factory     Run Code-Synthesizing Swarm Sort to emit a complete Python or Rust AI project\n\
            probe       Check live NVIDIA NIM + Token Harbor API connectivity & model catalogs\n\
          \n\
-         BUILD OPTIONS:\n\
+         KEY v0.4 RESEARCH & DATA FLAGS:\n\
+           --live-research                         Query live arXiv, HF Hub & GitHub before planning/building\n\
+           --auto-data                             Auto-discover & download a matching public HF dataset\n\
+           --hf-dataset <owner/name>               Download & train directly on a public HF dataset\n\
+           --max-rows <N>                          Max rows to stream from HF Datasets Server (default: 200)\n\
+           --kind <tabular|text>                   Dataset mode for fetch-data\n\
+         \n\
+         BUILD / FACTORY OPTIONS:\n\
            --request <TEXT>                        Describe the AI model you want built\n\
-           --data <PATH>                           Custom dataset (.csv for tabular, .txt for LM)\n\
+           --data <PATH>                           Local dataset (.csv for tabular, .txt for LM)\n\
            --task <spirals|bitlogic|waveforms|CSV> Explicit built-in or CSV task\n\
-           --arch <auto|mlp|moe|conv1d|transformer> Target model architecture (default: auto)\n\
+           --arch <auto|mlp|moe|conv1d|transformer> Target architecture (default: auto)\n\
            --backend <auto|native|factory>         Native Rust engine or Code Factory (default: auto)\n\
            --lang <python|rust>                    Target language for factory mode\n\
            --swarm-size <N>                        Models in the Swarm Sort line (default: 6)\n\
@@ -296,20 +350,76 @@ fn print_help() {
            --roster <auto|core4|elemental8|dynamic> Elemental swarm topology (default: auto)\n\
            --llm-calls <N|all>                     Live cloud LLM call cap (default: 16)\n\
            --offline                               Skip cloud APIs (deterministic local-tcb only)\n\
-           --export <PATH>                         Export winning model JSON\n\
+           --export <PATH>                         Export winning model or research dossier JSON\n\
            --out-dir <DIR>                         Output directory for factory projects\n\
-           --dump-roster <PATH>                    Export resolved elemental swarm roster JSON\n\
-           -v, --verbose                           Print every pair's Agent/Route/Critic step\n\
-         \n\
-         INFERENCE OPTIONS:\n\
-           predict  --model <JSON> --input \"0.2,-0.5\" [--input-csv batch.csv]\n\
-           generate --model <JSON> --prompt \"swarm \" [--tokens 96] [--temp 0.7] [--top-k 8]"
+           -v, --verbose                           Print every pair's Agent/Route/Critic step"
     );
+}
+
+fn print_research_dossier(d: &ResearchDossier) {
+    println!("==========================================================================");
+    println!("  LIVE WORLD RESEARCH STAGE (arXiv + Hugging Face Hub + GitHub)");
+    println!("==========================================================================");
+    println!("  Query:        \"{}\"", d.query_used);
+    println!("  Distilled by: {}", d.distilled_by);
+    if let Some(arch) = &d.recommended_arch {
+        println!("  Rec. Arch:    {arch}");
+    }
+    if let Some(ds) = &d.recommended_dataset_id {
+        println!("  Top HF Data:  {ds}");
+    }
+    if !d.papers.is_empty() {
+        println!("\n  [arXiv Papers ({})]", d.papers.len());
+        for p in d.papers.iter().take(4) {
+            let date: String = p.published.chars().take(10).collect();
+            println!("    - [{date}] {} ({})", p.title, p.url);
+        }
+    }
+    if !d.hf_models.is_empty() {
+        println!("\n  [Hugging Face SOTA Models ({})]", d.hf_models.len());
+        for m in d.hf_models.iter().take(4) {
+            println!("    - {} [{}] ({} dl, {} likes)", m.id, m.pipeline_tag, m.downloads, m.likes);
+        }
+    }
+    if !d.hf_datasets.is_empty() {
+        println!("\n  [Open Hugging Face Datasets ({})]", d.hf_datasets.len());
+        for ds in d.hf_datasets.iter().take(5) {
+            println!("    - {} ({} dl, {} likes)", ds.id, ds.downloads, ds.likes);
+        }
+    }
+    if !d.github_repos.is_empty() {
+        println!("\n  [GitHub Implementations ({})]", d.github_repos.len());
+        for r in d.github_repos.iter().take(3) {
+            println!("    - {} ({}*) — {}", r.full_name, r.stars, r.description);
+        }
+    }
+    if !d.key_insights.is_empty() {
+        println!("\n  [Distilled Research Insights]");
+        for ins in &d.key_insights {
+            println!("    * {ins}");
+        }
+    }
+    println!("==========================================================================\n");
+}
+
+fn print_fetched_dataset(f: &FetchedDataset) {
+    println!("=== PUBLIC DATASET ACQUIRED (Tier-0 Validated) ===");
+    println!("  Source:    {} (config={}, split={})", f.source_url, f.config, f.split);
+    println!("  Local:     {} ({} rows, {} bytes)", f.local_path.display(), f.row_count, f.char_count);
+    if let Some(tgt) = &f.target_column {
+        println!("  Features:  [{}] -> Target: {tgt}", f.feature_columns.join(", "));
+    } else {
+        println!("  Text Col:  [{}]", f.feature_columns.join(", "));
+    }
+    if !f.dropped_id_columns.is_empty() {
+        println!("  Hygiene:   dropped leakage ID column(s) {:?}", f.dropped_id_columns);
+    }
+    println!();
 }
 
 fn run_probe(pool: &ProviderPool) {
     println!("==========================================================================");
-    println!("  SWARM SORT v0.3 — Provider Connectivity Probe (Token Harbor + NVIDIA NIM)");
+    println!("  SWARM SORT v0.4 — Provider Connectivity Probe (Token Harbor + NVIDIA NIM)");
     println!("==========================================================================");
     for rep in pool.probe_all() {
         let status_label = if !rep.configured {
@@ -338,20 +448,19 @@ fn run_probe(pool: &ProviderPool) {
 }
 
 fn run_predict(args: &CliArgs) -> Result<(), String> {
-    let model_path = args
-        .model_path
-        .as_deref()
-        .unwrap_or("out/champion_model.json");
+    let model_path = args.model_path.as_deref().unwrap_or("out/champion_model.json");
     let raw = fs::read_to_string(model_path)
         .map_err(|e| format!("could not read model '{model_path}': {e}"))?;
     let model = NeuralModel::from_json(&raw)?;
 
-    println!("Loaded model: {} [family={}, params={}]", model.architecture_summary(), model.family.name(), model.param_count());
+    println!(
+        "Loaded model: {} [family={}, params={}]",
+        model.architecture_summary(),
+        model.family.name(),
+        model.param_count()
+    );
     if let Some(vec_str) = &args.input_vec {
-        let vals: Result<Vec<f64>, _> = vec_str
-            .split(',')
-            .map(|s| s.trim().parse::<f64>())
-            .collect();
+        let vals: Result<Vec<f64>, _> = vec_str.split(',').map(|s| s.trim().parse::<f64>()).collect();
         let features = vals.map_err(|_| format!("invalid --input '{vec_str}'"))?;
         let pred = model.predict_raw(&features)?;
         let probs_str: Vec<String> = pred
@@ -395,18 +504,12 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
             }
             let pred = model.predict_raw(&feats)?;
             count += 1;
-            println!(
-                "row {:>3} -> {} ({:.1}%)",
-                count,
-                pred.class_name,
-                pred.confidence * 100.0
-            );
+            println!("row {:>3} -> {} ({:.1}%)", count, pred.class_name, pred.confidence * 100.0);
         }
         println!("Predicted {count} rows.");
         return Ok(());
     }
 
-    // Default sample inference if neither --input nor --input-csv supplied.
     let sample: Vec<f64> = (0..model.input_dim)
         .map(|i| if i % 2 == 0 { 0.35 } else { -0.45 })
         .collect();
@@ -431,7 +534,10 @@ fn run_generate(args: &CliArgs) -> Result<(), String> {
         lm.architecture_summary(),
         lm.param_count()
     );
-    println!("Prompt: {:?} | tokens={} | temp={:.2} | top_k={}", args.prompt, args.tokens, args.temperature, args.top_k);
+    println!(
+        "Prompt: {:?} | tokens={} | temp={:.2} | top_k={}",
+        args.prompt, args.tokens, args.temperature, args.top_k
+    );
     println!("--------------------------------------------------------------------------");
     let generated = lm.generate(&args.prompt, args.tokens, args.temperature, args.top_k, &mut rng);
     println!("{generated}");
@@ -447,11 +553,11 @@ fn run_native_vector(
 ) -> Result<(), String> {
     let start = Instant::now();
     let dataset = Dataset::load(task, args.seed)?;
-    let passes = args.passes.unwrap_or(12);
+    let passes = args.passes.unwrap_or(10);
 
     println!("==========================================================================");
     println!(
-        "  SWARM SORT v0.3 — Native {} Builder (Hybrid Elemental Swarm)",
+        "  SWARM SORT v0.4 — Native {} Builder (Hybrid Elemental Swarm)",
         family.name().to_uppercase()
     );
     println!("==========================================================================");
@@ -465,10 +571,7 @@ fn run_native_vector(
     );
     println!(
         "Swarm:     {} slots | Passes: {} | Family: {} | Seed: {}",
-        args.swarm_size,
-        passes,
-        family.name(),
-        args.seed
+        args.swarm_size, passes, family.name(), args.seed
     );
     println!(
         "Providers: Token Harbor={} | NVIDIA NIM={} | Fallback=local-tcb",
@@ -567,11 +670,7 @@ fn run_native_vector(
         for (route, st) in &result.provider_telemetry {
             println!(
                 "  {:<50} | calls={:<3} | ok={:<3} | fail={:<2} | avg={}ms",
-                route,
-                st.calls,
-                st.successes,
-                st.failures,
-                st.avg_latency_ms()
+                route, st.calls, st.successes, st.failures, st.avg_latency_ms()
             );
         }
     }
@@ -610,19 +709,8 @@ fn run_native_vector(
     );
     println!("==========================================================================");
 
-    let export_target = args
-        .export_path
-        .as_deref()
-        .unwrap_or("out/champion_model.json");
+    let export_target = args.export_path.as_deref().unwrap_or("out/champion_model.json");
     write_artifact_file(export_target, &champion.model.to_json(), "champion AI model");
-    println!(
-        "Run inference: cargo run --release -- predict --model {export_target} --input \"{}\"",
-        (0..dataset.input_dim)
-            .map(|i| if i % 2 == 0 { "0.35" } else { "-0.45" })
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-
     if let Some(rp) = &args.dump_roster_path {
         write_artifact_file(rp, &result.roster.to_json(), "swarm roster");
     }
@@ -645,7 +733,7 @@ fn run_native_lm(
     let passes = args.passes.unwrap_or(6);
 
     println!("==========================================================================");
-    println!("  SWARM SORT v0.3 — Native Causal Transformer LM Builder (Pure Rust)");
+    println!("  SWARM SORT v0.4 — Native Causal Transformer LM Builder (Pure Rust)");
     println!("==========================================================================");
     println!(
         "Corpus:    {} | vocab={} | tokens train={} val={} test={}",
@@ -658,11 +746,6 @@ fn run_native_lm(
     println!(
         "Swarm:     {} slots | Passes: {} | d_model={} heads={} ctx={} | Seed: {}",
         args.swarm_size, passes, d_model, n_heads, ctx_len, args.seed
-    );
-    println!(
-        "Providers: Token Harbor={} | NVIDIA NIM={} | Fallback=local-tcb",
-        pool.token_harbor.key_status(),
-        pool.nvidia_nim.key_status()
     );
     println!("--------------------------------------------------------------------------");
 
@@ -709,11 +792,6 @@ fn run_native_lm(
         );
     }
 
-    println!("\n=== CHAMPION LINEAGE ===");
-    for step in &res.swarm[0].model.lineage {
-        println!("  -> {step}");
-    }
-
     println!("\n=== SAMPLE GENERATION (Autoregressive Top-K) ===");
     println!("{}", res.sample_generation);
 
@@ -740,14 +818,12 @@ fn run_native_lm(
 
     let export_target = args.export_path.as_deref().unwrap_or("out/champion_lm.json");
     write_artifact_file(export_target, &res.swarm[0].model.to_json(), "Transformer LM");
-    println!(
-        "Generate text: cargo run --release -- generate --model {export_target} --prompt \"swarm \" --tokens 100"
-    );
     Ok(())
 }
 
 fn run_factory(
     request: &str,
+    research_brief: Option<String>,
     lang: FactoryLang,
     data_csv: Option<String>,
     args: &CliArgs,
@@ -759,7 +835,7 @@ fn run_factory(
 
     println!("==========================================================================");
     println!(
-        "  SWARM SORT v0.3 — Code-Synthesizing AI Model Factory ({})",
+        "  SWARM SORT v0.4 — Code-Synthesizing AI Model Factory ({})",
         lang.name().to_uppercase()
     );
     println!("==========================================================================");
@@ -768,15 +844,11 @@ fn run_factory(
         "Swarm:     {} isolated projects | Passes: {} | Out: {}",
         swarm_size, passes, args.out_dir
     );
-    println!(
-        "Providers: Token Harbor={} | NVIDIA NIM={} | Fallback=local-tcb",
-        pool.token_harbor.key_status(),
-        pool.nvidia_nim.key_status()
-    );
     println!("--------------------------------------------------------------------------");
 
     let engine = SwarmFactoryEngine {
         request: request.to_string(),
+        research_brief,
         lang,
         data_csv,
         swarm_size,
@@ -804,34 +876,6 @@ fn run_factory(
             sw,
             r.note
         );
-    }
-
-    println!("\n=== FINAL SORTED SYNTHESIZED PROJECTS ===");
-    for (rank, slot) in res.slots.iter().enumerate() {
-        println!(
-            "  Rank #{rank} (slot {}, gen {}) | score={:.4} | val_acc={:.1}% | val_loss={:.4} | params={} | {}",
-            slot.id,
-            slot.generation,
-            slot.metrics.composite,
-            slot.metrics.val_acc * 100.0,
-            slot.metrics.val_loss,
-            slot.metrics.param_count,
-            slot.metrics.arch_desc
-        );
-    }
-
-    if !res.provider_telemetry.is_empty() {
-        println!("\n=== CLOUD PROVIDER TELEMETRY ===");
-        for (route, st) in &res.provider_telemetry {
-            println!(
-                "  {:<50} | calls={:<3} | ok={:<3} | fail={:<2} | avg={}ms",
-                route,
-                st.calls,
-                st.successes,
-                st.failures,
-                st.avg_latency_ms()
-            );
-        }
     }
 
     println!("\n==========================================================================");
@@ -882,39 +926,192 @@ fn main() {
     let llm_enabled = !args.offline && args.llm_calls != Some(0);
     let pool = ProviderPool::from_env(llm_enabled, args.llm_calls, args.timeout_secs);
 
-    let outcome = match args.mode {
+    let outcome: Result<(), String> = match args.mode {
         CommandMode::Probe => {
             run_probe(&pool);
             Ok(())
         }
         CommandMode::Predict => run_predict(&args),
         CommandMode::Generate => run_generate(&args),
+        CommandMode::Research => {
+            let req = args
+                .request
+                .as_deref()
+                .unwrap_or("mixture of experts neural architecture");
+            let dossier = run_live_research(req, &pool, args.timeout_secs);
+            print_research_dossier(&dossier);
+            let export_path = args
+                .export_path
+                .as_deref()
+                .unwrap_or("out/research_dossier.json");
+            write_artifact_file(export_path, &dossier.to_json(), "research dossier");
+            Ok(())
+        }
+        CommandMode::FetchData => {
+            let kind = args.data_kind.unwrap_or(DatasetDownloadKind::TabularCsv);
+            let cache_dir = Path::new("out/datasets");
+            let fetched = if let Some(ds_id) = &args.hf_dataset {
+                fetch_hf_dataset_to_local(ds_id, kind, args.max_rows, cache_dir, args.timeout_secs)
+            } else {
+                let req = args.request.as_deref().unwrap_or("iris classification");
+                let dossier = if args.live_research {
+                    let d = run_live_research(req, &pool, args.timeout_secs);
+                    print_research_dossier(&d);
+                    Some(d)
+                } else {
+                    None
+                };
+                auto_discover_and_fetch_dataset(
+                    req,
+                    kind,
+                    dossier.as_ref(),
+                    args.max_rows,
+                    cache_dir,
+                    args.timeout_secs,
+                )
+            };
+            fetched.map(|f| print_fetched_dataset(&f))
+        }
         CommandMode::Factory => {
             let req = args
                 .request
                 .as_deref()
                 .unwrap_or("build a compact high-accuracy nonlinear classifier");
+            let dossier = if args.live_research {
+                let d = run_live_research(req, &pool, args.timeout_secs);
+                print_research_dossier(&d);
+                write_artifact_file("out/research_dossier.json", &d.to_json(), "research dossier");
+                Some(d)
+            } else {
+                None
+            };
+            let mut data_csv = args.data_path.clone().filter(|p| p.ends_with(".csv"));
+            if data_csv.is_none() {
+                if let Some(ds_id) = &args.hf_dataset {
+                    let f = fetch_hf_dataset_to_local(
+                        ds_id,
+                        DatasetDownloadKind::TabularCsv,
+                        args.max_rows,
+                        Path::new("out/datasets"),
+                        args.timeout_secs,
+                    );
+                    match f {
+                        Ok(fd) => {
+                            print_fetched_dataset(&fd);
+                            data_csv = Some(fd.local_path.to_string_lossy().into_owned());
+                        }
+                        Err(e) => return fail_exit(&e),
+                    }
+                } else if args.auto_data {
+                    match auto_discover_and_fetch_dataset(
+                        req,
+                        DatasetDownloadKind::TabularCsv,
+                        dossier.as_ref(),
+                        args.max_rows,
+                        Path::new("out/datasets"),
+                        args.timeout_secs,
+                    ) {
+                        Ok(fd) => {
+                            print_fetched_dataset(&fd);
+                            data_csv = Some(fd.local_path.to_string_lossy().into_owned());
+                        }
+                        Err(e) => eprintln!("warning: --auto-data fallback ({e})"),
+                    }
+                }
+            }
             let lang = args.factory_lang.unwrap_or(FactoryLang::Python);
-            let data_csv = args
-                .data_path
-                .clone()
-                .filter(|p| p.ends_with(".csv"));
-            run_factory(req, lang, data_csv, &args, &pool)
+            run_factory(
+                req,
+                dossier.as_ref().map(ResearchDossier::prompt_brief),
+                lang,
+                data_csv,
+                &args,
+                &pool,
+            )
         }
         CommandMode::Build => {
-            if let Some(req) = &args.request {
-                let bp = plan_blueprint(
+            let req_text = args.request.clone();
+            let dossier = if args.live_research {
+                let q = req_text
+                    .as_deref()
+                    .unwrap_or("neural network model architecture");
+                let d = run_live_research(q, &pool, args.timeout_secs);
+                print_research_dossier(&d);
+                write_artifact_file("out/research_dossier.json", &d.to_json(), "research dossier");
+                Some(d)
+            } else {
+                None
+            };
+
+            // Determine blueprint first so we know whether auto-data should fetch Tabular CSV or Text Corpus.
+            let mut resolved_data = args.data_path.clone();
+            if let Some(req) = &req_text {
+                let mut bp = plan_blueprint(
                     req,
-                    args.data_path.as_deref(),
+                    resolved_data.as_deref(),
                     args.backend,
                     args.arch,
                     args.factory_lang,
+                    dossier.as_ref(),
                     &pool,
                 );
                 println!("=== BLUEPRINT PLANNER ===");
                 println!("  Request:    \"{}\"", bp.request);
                 println!("  Planned by: {}", bp.planned_by);
                 println!("  Decision:   {}\n", bp.rationale);
+
+                let needed_kind = match bp.plan {
+                    ResolvedPlan::NativeTransformerLm { .. } => DatasetDownloadKind::TextCorpus,
+                    _ => DatasetDownloadKind::TabularCsv,
+                };
+
+                if resolved_data.is_none() {
+                    if let Some(ds_id) = &args.hf_dataset {
+                        let f = fetch_hf_dataset_to_local(
+                            ds_id,
+                            args.data_kind.unwrap_or(needed_kind),
+                            args.max_rows,
+                            Path::new("out/datasets"),
+                            args.timeout_secs,
+                        );
+                        match f {
+                            Ok(fd) => {
+                                print_fetched_dataset(&fd);
+                                resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                            }
+                            Err(e) => return fail_exit(&e),
+                        }
+                    } else if args.auto_data {
+                        match auto_discover_and_fetch_dataset(
+                            req,
+                            args.data_kind.unwrap_or(needed_kind),
+                            dossier.as_ref(),
+                            args.max_rows,
+                            Path::new("out/datasets"),
+                            args.timeout_secs,
+                        ) {
+                            Ok(fd) => {
+                                print_fetched_dataset(&fd);
+                                resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                            }
+                            Err(e) => eprintln!("warning: --auto-data fallback ({e})"),
+                        }
+                    }
+                }
+
+                // Attach downloaded dataset path into the resolved plan.
+                if let Some(ref dp) = resolved_data {
+                    match &mut bp.plan {
+                        ResolvedPlan::NativeVector { task, .. } => *task = TaskKind::Csv(dp.clone()),
+                        ResolvedPlan::NativeTransformerLm { corpus_path, .. } => *corpus_path = Some(dp.clone()),
+                        ResolvedPlan::CodeFactory { data_csv, .. } => {
+                            if dp.ends_with(".csv") {
+                                *data_csv = Some(dp.clone());
+                            }
+                        }
+                    }
+                }
+
                 match bp.plan {
                     ResolvedPlan::NativeVector { family, task } => {
                         let effective_task = args.task.as_ref().unwrap_or(&task);
@@ -926,20 +1123,59 @@ fn main() {
                         n_heads,
                         ctx_len,
                     } => run_native_lm(corpus_path.as_deref(), d_model, n_heads, ctx_len, &args, &pool),
-                    ResolvedPlan::CodeFactory { lang, data_csv } => {
-                        run_factory(req, lang, data_csv, &args, &pool)
-                    }
+                    ResolvedPlan::CodeFactory { lang, data_csv } => run_factory(
+                        req,
+                        dossier.as_ref().map(ResearchDossier::prompt_brief),
+                        lang,
+                        data_csv,
+                        &args,
+                        &pool,
+                    ),
                 }
             } else if args.arch == RequestedArch::TransformerLm {
-                run_native_lm(args.data_path.as_deref(), 16, 2, 24, &args, &pool)
+                if resolved_data.is_none() {
+                    if let Some(ds_id) = &args.hf_dataset {
+                        match fetch_hf_dataset_to_local(
+                            ds_id,
+                            DatasetDownloadKind::TextCorpus,
+                            args.max_rows,
+                            Path::new("out/datasets"),
+                            args.timeout_secs,
+                        ) {
+                            Ok(fd) => {
+                                print_fetched_dataset(&fd);
+                                resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                            }
+                            Err(e) => return fail_exit(&e),
+                        }
+                    }
+                }
+                run_native_lm(resolved_data.as_deref(), 16, 2, 24, &args, &pool)
             } else {
+                if resolved_data.is_none() {
+                    if let Some(ds_id) = &args.hf_dataset {
+                        match fetch_hf_dataset_to_local(
+                            ds_id,
+                            DatasetDownloadKind::TabularCsv,
+                            args.max_rows,
+                            Path::new("out/datasets"),
+                            args.timeout_secs,
+                        ) {
+                            Ok(fd) => {
+                                print_fetched_dataset(&fd);
+                                resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                            }
+                            Err(e) => return fail_exit(&e),
+                        }
+                    }
+                }
                 let family = match args.arch {
                     RequestedArch::Moe => ModelFamily::Moe,
                     RequestedArch::Conv1d => ModelFamily::Conv1d,
                     _ => ModelFamily::Mlp,
                 };
                 let task = args.task.clone().unwrap_or_else(|| {
-                    if let Some(dp) = &args.data_path {
+                    if let Some(dp) = &resolved_data {
                         TaskKind::Csv(dp.clone())
                     } else if family == ModelFamily::Conv1d {
                         TaskKind::Waveforms
@@ -953,7 +1189,11 @@ fn main() {
     };
 
     if let Err(e) = outcome {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+        fail_exit(&e);
     }
+}
+
+fn fail_exit(msg: &str) {
+    eprintln!("error: {msg}");
+    std::process::exit(1);
 }
