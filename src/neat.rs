@@ -15,7 +15,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::dataset::Sample;
-use crate::providers::json_escape;
+use crate::model::{extract_json_bracket_section, split_top_level_objects};
+use crate::providers::{
+    extract_json_bool_for_key, extract_json_number_for_key, extract_json_string_for_key,
+    json_escape,
+};
 use crate::rng::Rng;
 
 /// Topological role of a node in a NEAT genome.
@@ -32,6 +36,15 @@ impl NodeKind {
             Self::Input => "input",
             Self::Hidden => "hidden",
             Self::Output => "output",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "input" => Some(Self::Input),
+            "hidden" => Some(Self::Hidden),
+            "output" => Some(Self::Output),
+            _ => None,
         }
     }
 }
@@ -56,6 +69,16 @@ impl NeatAct {
             Self::Relu => "relu",
             Self::Sigmoid => "sigmoid",
             Self::Sin => "sin",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tanh" => Some(Self::Tanh),
+            "relu" => Some(Self::Relu),
+            "sigmoid" => Some(Self::Sigmoid),
+            "sin" => Some(Self::Sin),
+            _ => None,
         }
     }
 
@@ -117,6 +140,17 @@ impl InnovationTracker {
         }
     }
 
+    /// Initializes a tracker continuing monotonically after an existing persisted genome's
+    /// maximum node ID and innovation number.
+    pub fn from_existing(next_node_id: usize, next_innovation: u64) -> Self {
+        Self {
+            next_innovation: next_innovation.max(1),
+            next_node_id,
+            edge_innovations: HashMap::new(),
+            split_nodes: HashMap::new(),
+        }
+    }
+
     /// Clears generation-local deduplication maps at the start of a new generation while
     /// monotonically preserving global innovation and node ID counters.
     pub fn reset_generation(&mut self) {
@@ -131,7 +165,7 @@ impl InnovationTracker {
             return innov;
         }
         let id = self.next_innovation;
-        self.next_innovation += 1;
+        self.next_innovation = self.next_innovation.saturating_add(1);
         self.edge_innovations.insert((in_node, out_node), id);
         id
     }
@@ -143,7 +177,7 @@ impl InnovationTracker {
             return nid;
         }
         let nid = self.next_node_id;
-        self.next_node_id += 1;
+        self.next_node_id = self.next_node_id.saturating_add(1);
         self.split_nodes.insert(conn_innovation, nid);
         nid
     }
@@ -609,7 +643,7 @@ impl NeatGenome {
         out.push_str(&format!("  \"id\": {},\n", self.id));
         out.push_str(&format!("  \"input_dim\": {},\n", self.input_dim));
         out.push_str(&format!("  \"output_dim\": {},\n", self.output_dim));
-        out.push_str(&format!("  \"fitness\": {:.6},\n", self.fitness));
+        out.push_str(&format!("  \"fitness\": {:.8},\n", self.fitness));
         out.push_str(&format!("  \"hidden_nodes\": {},\n", self.hidden_node_count()));
         out.push_str(&format!(
             "  \"enabled_connections\": {},\n",
@@ -633,7 +667,7 @@ impl NeatGenome {
         for (idx, n) in self.nodes.iter().enumerate() {
             let comma = if idx + 1 < self.nodes.len() { "," } else { "" };
             out.push_str(&format!(
-                "    {{\"id\": {}, \"kind\": \"{}\", \"bias\": {:.6}, \"act\": \"{}\"}}{comma}\n",
+                "    {{\"id\": {}, \"kind\": \"{}\", \"bias\": {:.8}, \"act\": \"{}\"}}{comma}\n",
                 n.id,
                 json_escape(n.kind.name()),
                 n.bias,
@@ -646,13 +680,187 @@ impl NeatGenome {
         for (idx, c) in self.connections.iter().enumerate() {
             let comma = if idx + 1 < self.connections.len() { "," } else { "" };
             out.push_str(&format!(
-                "    {{\"in_node\": {}, \"out_node\": {}, \"weight\": {:.6}, \"enabled\": {}, \"innovation\": {}}}{comma}\n",
+                "    {{\"in_node\": {}, \"out_node\": {}, \"weight\": {:.8}, \"enabled\": {}, \"innovation\": {}}}{comma}\n",
                 c.in_node, c.out_node, c.weight, c.enabled, c.innovation
             ));
         }
         out.push_str("  ]\n");
         out.push_str("}\n");
         out
+    }
+
+    /// Deserializes a [`NeatGenome`] from JSON produced by [`NeatGenome::to_json`],
+    /// validating finiteness, node/edge integrity, and strict DAG acyclicity.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let id = extract_json_number_for_key(json, "id")
+            .ok_or_else(|| "neat genome JSON missing 'id'".to_string())?;
+        let input_dim_f = extract_json_number_for_key(json, "input_dim")
+            .ok_or_else(|| "neat genome JSON missing 'input_dim'".to_string())?;
+        let output_dim_f = extract_json_number_for_key(json, "output_dim")
+            .ok_or_else(|| "neat genome JSON missing 'output_dim'".to_string())?;
+        let fitness = extract_json_number_for_key(json, "fitness").unwrap_or(0.0);
+
+        if !id.is_finite()
+            || !input_dim_f.is_finite()
+            || !output_dim_f.is_finite()
+            || !fitness.is_finite()
+            || !(0.0..=1_000_000_000.0).contains(&id)
+            || !(1.0..=4096.0).contains(&input_dim_f)
+            || !(1.0..=1024.0).contains(&output_dim_f)
+        {
+            return Err("neat genome JSON contains out-of-range header dimensions or non-finite values".to_string());
+        }
+        let input_dim = input_dim_f.round() as usize;
+        let output_dim = output_dim_f.round() as usize;
+
+        let nodes_section = extract_json_bracket_section(json, "\"nodes\"", '[', ']')
+            .ok_or_else(|| "neat genome JSON missing 'nodes' array".to_string())?;
+        let mut nodes = Vec::new();
+        let mut node_kinds: HashMap<usize, NodeKind> = HashMap::new();
+        for obj in split_top_level_objects(nodes_section) {
+            let nid_f = extract_json_number_for_key(obj, "id")
+                .ok_or_else(|| "neat node missing 'id'".to_string())?;
+            if !nid_f.is_finite() || !(0.0..=1_000_000.0).contains(&nid_f) {
+                return Err("neat node has invalid or out-of-range 'id'".to_string());
+            }
+            let nid = nid_f.round() as usize;
+            let kind_str = extract_json_string_for_key(obj, "kind")
+                .ok_or_else(|| "neat node missing 'kind'".to_string())?;
+            let kind = NodeKind::from_str(&kind_str)
+                .ok_or_else(|| format!("unknown neat node kind '{kind_str}'"))?;
+            let bias = extract_json_number_for_key(obj, "bias")
+                .ok_or_else(|| "neat node missing 'bias'".to_string())?;
+            if !bias.is_finite() {
+                return Err("neat node has non-finite 'bias'".to_string());
+            }
+            let act_str = extract_json_string_for_key(obj, "act")
+                .ok_or_else(|| "neat node missing 'act'".to_string())?;
+            let act = NeatAct::from_str(&act_str)
+                .ok_or_else(|| format!("unknown neat activation '{act_str}'"))?;
+            if node_kinds.insert(nid, kind).is_some() {
+                return Err(format!("duplicate neat node id {nid}"));
+            }
+            nodes.push(NodeGene {
+                id: nid,
+                kind,
+                bias,
+                act,
+            });
+        }
+
+        if nodes.is_empty() {
+            return Err("neat genome JSON has empty 'nodes' array".to_string());
+        }
+        for i in 0..input_dim {
+            if node_kinds.get(&i) != Some(&NodeKind::Input) {
+                return Err(format!("neat genome missing required input node {i}"));
+            }
+        }
+        for o in 0..output_dim {
+            let oid = input_dim + o;
+            if node_kinds.get(&oid) != Some(&NodeKind::Output) {
+                return Err(format!("neat genome missing required output node {oid}"));
+            }
+        }
+
+        let conns_section = extract_json_bracket_section(json, "\"connections\"", '[', ']')
+            .ok_or_else(|| "neat genome JSON missing 'connections' array".to_string())?;
+        let mut connections = Vec::new();
+        let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
+        for obj in split_top_level_objects(conns_section) {
+            let in_f = extract_json_number_for_key(obj, "in_node")
+                .ok_or_else(|| "neat connection missing 'in_node'".to_string())?;
+            let out_f = extract_json_number_for_key(obj, "out_node")
+                .ok_or_else(|| "neat connection missing 'out_node'".to_string())?;
+            let weight = extract_json_number_for_key(obj, "weight")
+                .ok_or_else(|| "neat connection missing 'weight'".to_string())?;
+            let enabled = extract_json_bool_for_key(obj, "enabled")
+                .ok_or_else(|| "neat connection missing 'enabled'".to_string())?;
+            let innov_f = extract_json_number_for_key(obj, "innovation")
+                .ok_or_else(|| "neat connection missing 'innovation'".to_string())?;
+
+            if !in_f.is_finite()
+                || !out_f.is_finite()
+                || !weight.is_finite()
+                || !innov_f.is_finite()
+                || !(0.0..=1_000_000.0).contains(&in_f)
+                || !(0.0..=1_000_000.0).contains(&out_f)
+                || !(0.0..=1_000_000_000.0).contains(&innov_f)
+            {
+                return Err("neat connection has invalid, out-of-range, or non-finite field".to_string());
+            }
+            let in_node = in_f.round() as usize;
+            let out_node = out_f.round() as usize;
+            let innovation = innov_f.round() as u64;
+
+            if in_node == out_node {
+                return Err(format!("neat genome contains self-loop on node {in_node}"));
+            }
+            if !node_kinds.contains_key(&in_node) || !node_kinds.contains_key(&out_node) {
+                return Err(format!(
+                    "neat connection ({in_node}->{out_node}) references unknown node"
+                ));
+            }
+            if node_kinds.get(&in_node) == Some(&NodeKind::Output)
+                || node_kinds.get(&out_node) == Some(&NodeKind::Input)
+            {
+                return Err(format!(
+                    "neat connection ({in_node}->{out_node}) violates feedforward direction"
+                ));
+            }
+            if !seen_edges.insert((in_node, out_node)) {
+                return Err(format!("duplicate neat connection ({in_node}->{out_node})"));
+            }
+
+            connections.push(ConnectionGene {
+                in_node,
+                out_node,
+                weight,
+                enabled,
+                innovation,
+            });
+        }
+
+        // Strict DAG acyclicity check over ALL connections (so toggling never creates a cycle).
+        let mut in_deg: HashMap<usize, usize> =
+            nodes.iter().map(|n| (n.id, 0usize)).collect();
+        let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for c in &connections {
+            adj.entry(c.in_node).or_default().push(c.out_node);
+            if let Some(d) = in_deg.get_mut(&c.out_node) {
+                *d += 1;
+            }
+        }
+        let mut queue: VecDeque<usize> = in_deg
+            .iter()
+            .filter_map(|(&nid, &d)| if d == 0 { Some(nid) } else { None })
+            .collect();
+        let mut visited = 0usize;
+        while let Some(u) = queue.pop_front() {
+            visited += 1;
+            if let Some(nbrs) = adj.get(&u) {
+                for &v in nbrs {
+                    if let Some(d) = in_deg.get_mut(&v) {
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+        if visited != nodes.len() {
+            return Err("neat genome JSON contains a directed cycle".to_string());
+        }
+
+        Ok(Self {
+            id: id.round() as usize,
+            input_dim,
+            output_dim,
+            nodes,
+            connections,
+            fitness,
+        })
     }
 }
 
@@ -1144,14 +1352,9 @@ impl NeatEngine {
         train_samples: &[Sample],
         val_samples: &[Sample],
     ) -> NeatEvolutionReport {
-        let eval_val = if val_samples.is_empty() {
-            train_samples
-        } else {
-            val_samples
-        };
         let mut rng = Rng::new(self.cfg.seed ^ 0x4E45_4154_0009);
         let mut tracker = InnovationTracker::new(input_dim + 1);
-        let mut pop = SpeciatedPopulation::new(
+        let pop = SpeciatedPopulation::new(
             self.cfg.pop_size,
             input_dim,
             1,
@@ -1159,13 +1362,134 @@ impl NeatEngine {
             &mut tracker,
             &mut rng,
         );
+        self.run_evolution_loop(pop, tracker, rng, None, train_samples, val_samples)
+    }
+
+    /// Continues speciated NEAT evolution directly from an optional persisted champion genome.
+    ///
+    /// When `seed_champion` is `None` (or dimension-mismatched), delegates identically to
+    /// [`NeatEngine::evolve`]. Otherwise initializes `InnovationTracker` past the champion's
+    /// highest node/innovation IDs and seeds the initial population with:
+    /// - index 0: exact preserved elite copy of `seed_champion`
+    /// - ~70% of population: structural & weight-mutated descendants of `seed_champion`
+    /// - ~30% of population: fresh minimal genomes for topological diversity injection
+    pub fn evolve_from_seed(
+        &self,
+        input_dim: usize,
+        seed_champion: Option<&NeatGenome>,
+        train_samples: &[Sample],
+        val_samples: &[Sample],
+    ) -> NeatEvolutionReport {
+        let Some(prev) = seed_champion else {
+            return self.evolve(input_dim, train_samples, val_samples);
+        };
+        if prev.input_dim != input_dim || prev.output_dim != 1 {
+            return self.evolve(input_dim, train_samples, val_samples);
+        }
+
+        let mut rng = Rng::new(self.cfg.seed ^ 0x4E45_4154_5EED);
+        let max_node_id = prev.nodes.iter().map(|n| n.id).max().unwrap_or(input_dim);
+        let max_innov = prev.connections.iter().map(|c| c.innovation).max().unwrap_or(0);
+        let mut tracker = InnovationTracker::from_existing(
+            max_node_id.saturating_add(1).max(input_dim.saturating_add(1)),
+            max_innov.saturating_add(1),
+        );
+
+        let n = self.cfg.pop_size.max(6);
+        let seeded_end = ((n * 70) / 100).max(2).min(n);
+        let mut genomes = Vec::with_capacity(n);
+
+        // Slot 0: untouched preserved elite.
+        let mut elite = prev.clone();
+        elite.id = 0;
+        genomes.push(elite);
+
+        // 70%: mutated structural/weight descendants of the persisted champion.
+        for id in 1..seeded_end {
+            let mut child = prev.clone();
+            child.id = id;
+            child.fitness = 0.0;
+            child.mutate_weights(&mut rng);
+            if rng.next_f64() < self.cfg.add_conn_prob {
+                child.mutate_add_connection(&mut tracker, &mut rng);
+            }
+            if rng.next_f64() < self.cfg.add_node_prob {
+                child.mutate_add_node(&mut tracker, &mut rng);
+            }
+            if rng.next_f64() < self.cfg.toggle_prob {
+                child.toggle_connection(&mut rng);
+            }
+            genomes.push(child);
+        }
+
+        // 30%: fresh minimal genomes to sustain topological diversity across generations.
+        for id in seeded_end..n {
+            let frac = if id % 3 == 0 {
+                0.28
+            } else if id % 3 == 1 {
+                0.45
+            } else {
+                0.65
+            };
+            genomes.push(NeatGenome::new_minimal(
+                id,
+                input_dim,
+                1,
+                frac,
+                &mut tracker,
+                &mut rng,
+            ));
+        }
+
+        let pop = SpeciatedPopulation {
+            genomes,
+            species: Vec::new(),
+            compat_threshold: self.cfg.compat_threshold.max(0.4),
+            c1: 1.0,
+            c2: 1.0,
+            c3: 0.45,
+            next_species_id: 1,
+            next_genome_id: n,
+        };
+
+        self.run_evolution_loop(pop, tracker, rng, Some(prev), train_samples, val_samples)
+    }
+
+    fn run_evolution_loop(
+        &self,
+        mut pop: SpeciatedPopulation,
+        mut tracker: InnovationTracker,
+        mut rng: Rng,
+        seed_elite: Option<&NeatGenome>,
+        train_samples: &[Sample],
+        val_samples: &[Sample],
+    ) -> NeatEvolutionReport {
+        let eval_val = if val_samples.is_empty() {
+            train_samples
+        } else {
+            val_samples
+        };
 
         let generations = self.cfg.generations.max(1);
+        let varying_inputs = compute_varying_input_mask(train_samples, pop.genomes[0].input_dim);
+        if varying_inputs.iter().any(|&v| v) {
+            for g in &mut pop.genomes {
+                prune_constant_input_edges(g, &varying_inputs);
+            }
+        }
         let mut history = Vec::with_capacity(generations);
         let mut peak_species = 0usize;
         let mut gen0_val_fitness = 0.0;
         let mut gen0_val_acc = 0.0;
-        let mut best_overall: Option<(NeatGenome, f64, f64, f64)> = None;
+        let mut best_overall: Option<(NeatGenome, f64, f64, f64)> = seed_elite.map(|elite| {
+            let mut clean = elite.clone();
+            if varying_inputs.iter().any(|&v| v) {
+                prune_constant_input_edges(&mut clean, &varying_inputs);
+            }
+            let (vf, va, vl) = evaluate_genome_binary(&clean, eval_val);
+            clean.fitness = vf;
+            (clean, vf, va, vl)
+        });
 
         for gen in 0..generations {
             let mut best_train_idx = 0usize;
@@ -1217,6 +1541,11 @@ impl NeatEngine {
 
             if gen + 1 < generations {
                 pop.reproduce_next_generation(&mut tracker, &self.cfg, &mut rng);
+                if varying_inputs.iter().any(|&v| v) {
+                    for g in &mut pop.genomes {
+                        prune_constant_input_edges(g, &varying_inputs);
+                    }
+                }
             }
         }
 
@@ -1235,6 +1564,43 @@ impl NeatEngine {
             total_innovations: tracker.total_innovations(),
             active_input_importance,
             history,
+        }
+    }
+}
+
+/// Computes which input features have positive variance strictly on `train_samples`
+/// (zero-leakage `VarianceThreshold(0.0)` hygiene — never inspects validation/unseen data).
+fn compute_varying_input_mask(train_samples: &[Sample], input_dim: usize) -> Vec<bool> {
+    if train_samples.len() < 2 || input_dim == 0 {
+        return vec![true; input_dim];
+    }
+    let mut min_v = vec![f64::INFINITY; input_dim];
+    let mut max_v = vec![f64::NEG_INFINITY; input_dim];
+    for s in train_samples {
+        for i in 0..input_dim.min(s.features.len()) {
+            let x = s.features[i];
+            if x.is_finite() {
+                if x < min_v[i] {
+                    min_v[i] = x;
+                }
+                if x > max_v[i] {
+                    max_v[i] = x;
+                }
+            }
+        }
+    }
+    (0..input_dim)
+        .map(|i| (max_v[i] - min_v[i]).abs() > 1e-9)
+        .collect()
+}
+
+/// Disables incoming edges originating from strictly zero-variance training inputs
+/// so uncalibrated random weights on constant columns never corrupt out-of-distribution generalization.
+fn prune_constant_input_edges(genome: &mut NeatGenome, varying_inputs: &[bool]) {
+    for c in &mut genome.connections {
+        if c.in_node < varying_inputs.len() && !varying_inputs[c.in_node] {
+            c.enabled = false;
+            c.weight = 0.0;
         }
     }
 }
@@ -1359,5 +1725,96 @@ mod tests {
         let json = report.champion.to_json();
         assert!(json.contains("\"neat_genome\""));
         assert!(json.contains("\"active_input_importance\""));
+    }
+
+    #[test]
+    fn neat_json_round_trip_and_evolve_from_seed_preserves_and_improves() {
+        let template = BlockHeader::build_candidate_template(1, 12, 77);
+        let ds = build_pow_dataset(&template, 4, false, 280, 77);
+
+        let eng1 = NeatEngine::new(NeatConfig {
+            pop_size: 24,
+            generations: 4,
+            compat_threshold: 1.8,
+            target_species: 4,
+            seed: 77,
+            ..NeatConfig::default()
+        });
+        let rep1 = eng1.evolve(BTC_POW_FEATURE_DIM, &ds.train, &ds.val);
+
+        let json = rep1.champion.to_json();
+        let reloaded = NeatGenome::from_json(&json).expect("reload NEAT genome JSON");
+        assert_eq!(reloaded.input_dim, rep1.champion.input_dim);
+        assert_eq!(reloaded.output_dim, rep1.champion.output_dim);
+        assert_eq!(reloaded.nodes.len(), rep1.champion.nodes.len());
+        assert_eq!(reloaded.connections.len(), rep1.champion.connections.len());
+
+        // Exact prediction parity across all validation samples.
+        for s in &ds.val {
+            let p1 = rep1.champion.predict_hit_prob(&s.features);
+            let p2 = reloaded.predict_hit_prob(&s.features);
+            assert!(
+                (p1 - p2).abs() < 1e-6,
+                "NEAT JSON round-trip prediction drift: {p1} vs {p2}"
+            );
+        }
+
+        // Cyclic and empty genomes must be cleanly rejected.
+        let cyclic_json = r#"{
+            "id": 1, "input_dim": 1, "output_dim": 1, "fitness": 0.5,
+            "nodes": [
+                {"id": 0, "kind": "input", "bias": 0.0, "act": "tanh"},
+                {"id": 1, "kind": "output", "bias": 0.0, "act": "sigmoid"},
+                {"id": 2, "kind": "hidden", "bias": 0.0, "act": "tanh"},
+                {"id": 3, "kind": "hidden", "bias": 0.0, "act": "tanh"}
+            ],
+            "connections": [
+                {"in_node": 2, "out_node": 3, "weight": 1.0, "enabled": true, "innovation": 1},
+                {"in_node": 3, "out_node": 2, "weight": 1.0, "enabled": true, "innovation": 2}
+            ]
+        }"#;
+        assert!(NeatGenome::from_json(cyclic_json).is_err());
+        assert!(NeatGenome::from_json("{\"id\":0,\"input_dim\":2,\"output_dim\":1,\"nodes\":[],\"connections\":[]}").is_err());
+
+        // Continuation evolution from reloaded champion must preserve or improve validation fitness.
+        let eng2 = NeatEngine::new(NeatConfig {
+            pop_size: 24,
+            generations: 4,
+            compat_threshold: 1.8,
+            target_species: 4,
+            seed: 109,
+            ..NeatConfig::default()
+        });
+        let rep2 = eng2.evolve_from_seed(BTC_POW_FEATURE_DIM, Some(&reloaded), &ds.train, &ds.val);
+        assert!(
+            rep2.final_val_fitness >= rep1.final_val_fitness - 1e-6,
+            "evolve_from_seed regressed: before={:.6}, after={:.6}",
+            rep1.final_val_fitness,
+            rep2.final_val_fitness
+        );
+        assert!(rep2.total_innovations >= rep1.total_innovations);
+
+        // Overflowing 1e30 IDs / innovations / dimensions must be rejected cleanly (Fix B3).
+        let huge_innov = r#"{
+            "id": 1, "input_dim": 1, "output_dim": 1, "fitness": 0.5,
+            "nodes": [
+                {"id": 0, "kind": "input", "bias": 0.0, "act": "tanh"},
+                {"id": 1, "kind": "output", "bias": 0.0, "act": "sigmoid"}
+            ],
+            "connections": [
+                {"in_node": 0, "out_node": 1, "weight": 0.5, "enabled": true, "innovation": 1e30}
+            ]
+        }"#;
+        assert!(NeatGenome::from_json(huge_innov).is_err());
+
+        let huge_node = r#"{
+            "id": 1e30, "input_dim": 1, "output_dim": 1, "fitness": 0.5,
+            "nodes": [
+                {"id": 0, "kind": "input", "bias": 0.0, "act": "tanh"},
+                {"id": 1, "kind": "output", "bias": 0.0, "act": "sigmoid"}
+            ],
+            "connections": []
+        }"#;
+        assert!(NeatGenome::from_json(huge_node).is_err());
     }
 }

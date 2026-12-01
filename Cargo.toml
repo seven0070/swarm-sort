@@ -1,8 +1,8 @@
 [package]
 name = "swarm-sort"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
-description = "Live-Researched Hybrid Elemental Swarm Sort AI Model Builder (v0.9 Self-Evolving Bitcoin PoW AI Organism: GroMo Dynamic Neural Growth, NEAT Structural Neuroevolution, Avalanche EWC+Replay Continual Learning, ShinkaEvolve Multi-Island Policy Evolution, Platonic Reasoning Core & Kaggle GPU Bridge)"
+description = "Autonomous Continuously Evolving Pure-Rust AI Model-Building System (v1.0.0 Recursive Multi-Generation Self-Improvement, Self-Directed Research, Persistent Knowledge Ledger, Zero-Leakage Unseen Validation, GroMo + NEAT + Avalanche + ShinkaEvolve + SwarmSort + Bitcoin PoW & Kaggle GPU Bridge)"
 
 [profile.release]
 opt-level = 3

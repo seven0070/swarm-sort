@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use swarm_sort::autonomous_loop::{run_autonomous_evolution, AutonomousConfig};
 use swarm_sort::btc_evolve::{run_btc_evolve_organism, BtcEvolveConfig};
 use swarm_sort::btc_pow::{run_btc_pow_pipeline, BtcPowConfig};
 use swarm_sort::data_hub::{
@@ -24,13 +25,15 @@ use swarm_sort::researcher::WorkKind;
 use swarm_sort::rng::Rng;
 use swarm_sort::roster::RosterMode;
 use swarm_sort::spec::{
-    is_btc_pow_request, plan_blueprint, BuildBackend, RequestedArch, ResolvedPlan,
+    is_autonomous_evolution_request, is_btc_pow_request, plan_blueprint, BuildBackend,
+    RequestedArch, ResolvedPlan,
 };
 use swarm_sort::swarm_sort::{SwarmConfig, SwarmSortEngine};
 use swarm_sort::transformer::{SwarmSortLmEngine, TransformerLm};
 
 enum CommandMode {
     Build,
+    Evolve,
     BtcPow,
     BtcEvolve,
     Predict,
@@ -109,6 +112,10 @@ struct CliArgs {
     gromo_steps: usize,
     shinka_iters: usize,
     shinka_islands: usize,
+    // v1.0 Autonomous Multi-Generation Self-Evolving AI System options
+    generations: usize,
+    state_dir: String,
+    state_dir_explicit: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -120,6 +127,10 @@ fn parse_args() -> Result<CliArgs, String> {
         match first.as_str() {
             "build" => {
                 mode = CommandMode::Build;
+                i = 1;
+            }
+            "evolve" | "autonomous" | "autonomous-evolve" => {
+                mode = CommandMode::Evolve;
                 i = 1;
             }
             "btc-pow" | "btc" | "pow" => {
@@ -240,12 +251,16 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut entropy_thresh = 0.45f64;
     let mut difficulty_bits = 12u32;
     let mut btc_blocks = 3usize;
+    let mut btc_blocks_explicit = false;
     let mut btc_samples = 600usize;
     let mut btc_samples_explicit = false;
     let mut neat_gens = 8usize;
     let mut gromo_steps = 2usize;
     let mut shinka_iters = 8usize;
     let mut shinka_islands = 2usize;
+    let mut generations = 3usize;
+    let mut state_dir = "out/autonomous_swarm".to_string();
+    let mut state_dir_explicit = false;
 
     // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
     if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
@@ -504,6 +519,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --blocks '{v}'"))?
                     .max(1);
+                btc_blocks_explicit = true;
             }
             "--samples" => {
                 i += 1;
@@ -546,6 +562,22 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --islands '{v}'"))?
                     .clamp(1, 8);
             }
+            "--generations" | "--gens" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--generations requires a positive integer")?;
+                generations = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --generations '{v}'"))?
+                    .clamp(1, 1000);
+            }
+            "--state-dir" => {
+                i += 1;
+                state_dir = raw_args
+                    .get(i)
+                    .ok_or("--state-dir requires a directory path")?
+                    .clone();
+                state_dir_explicit = true;
+            }
             "-v" | "--verbose" => verbose = true,
             unknown => return Err(format!("unknown argument '{unknown}' (try --help)")),
         }
@@ -568,6 +600,9 @@ fn parse_args() -> Result<CliArgs, String> {
         if !btc_samples_explicit {
             btc_samples = 400;
         }
+    }
+    if matches!(mode, CommandMode::Evolve) && !btc_blocks_explicit {
+        btc_blocks = 2;
     }
 
     Ok(CliArgs {
@@ -625,14 +660,20 @@ fn parse_args() -> Result<CliArgs, String> {
         gromo_steps,
         shinka_iters,
         shinka_islands,
+        generations,
+        state_dir,
+        state_dir_explicit,
     })
 }
 
 fn print_help() {
     println!(
-        "swarm-sort v0.9 — Self-Evolving Bitcoin PoW AI Organism (GroMo + NEAT + Avalanche + ShinkaEvolve), Platonic Reasoning Core, Frontier Inference & Kaggle GPU Bridge (Rust)\n\
+        "swarm-sort v1.0.0 — Autonomous Continuously Evolving Pure-Rust AI Model-Building System\n\
+         (Self-Directed Research, Recursive Meta-Learning, Persistent Knowledge Ledger, Zero-Leakage Unseen Validation,\n\
+          GroMo + NEAT + Avalanche + ShinkaEvolve + SwarmSort, Bitcoin PoW, Platonic Reasoning Core & Kaggle Bridge)\n\
          \n\
          SUBCOMMANDS:\n\
+           evolve          Run v1.0.0 Autonomous Multi-Generation Self-Evolving AI Loop (persistent & zero-leakage; alias: autonomous)\n\
            build           Plan & build an AI model from --request / --data / --auto-data (default)\n\
            btc-evolve      Run local-only v0.9 Self-Evolving Bitcoin PoW AI Organism (NEAT + GroMo + Avalanche + ShinkaEvolve)\n\
            btc-pow         Run local-only Bitcoin PoW Header/Nonce Explorer & Reduced-Round SHA-256 Neural Cryptanalysis\n\
@@ -650,13 +691,19 @@ fn print_help() {
            factory         Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
            probe           Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
          \n\
+         AUTONOMOUS RECURSIVE EVOLUTION FLAGS (v1.0.0, 100% local):\n\
+           --generations <N>                       Generations to execute per invocation (resumes automatically; default: 3)\n\
+           --state-dir <DIR>                       Persistent ledger, champions & report directory (default: out/autonomous_swarm)\n\
+           --difficulty-bits <N>                   Full 64-round regtest Bitcoin difficulty bits, 4..=20 (default: 12)\n\
+           --blocks <N>                            Verified Bitcoin blocks to mine per generation (default: 2 evolve / 3 btc)\n\
+           --live-research                         Enable live arXiv/HF/GitHub/Kaggle self-directed research when online\n\
+           --offline                               100% deterministic local-only execution\n\
+         \n\
          SELF-EVOLVING BITCOIN POW ORGANISM FLAGS (v0.9, 100% local):\n\
            --neat-gens <N>                         NEAT structural neuroevolution generations (default: 8)\n\
            --gromo-steps <N>                       GroMo SVD dynamic neural growth steps (default: 2)\n\
            --shinka-iters <N>                      ShinkaEvolve policy self-improvement iterations (default: 8)\n\
            --islands <N>                           ShinkaEvolve multi-island archive count, 1..=8 (default: 2)\n\
-           --difficulty-bits <N>                   Leading-zero difficulty bits per block, clamped 4..=20 (default: 12)\n\
-           --blocks <N>                            Number of autonomous candidate block headers to mine (default: 3)\n\
            --samples <N>                           Balanced 50/50 dataset size per experience / rung (default: 400 btc-evolve / 600 btc-pow)\n\
            --out-dir <DIR>                         Output directory for exported artifacts (default: out/btc_evolve_model / out/btc_pow_model)\n\
          \n\
@@ -886,9 +933,9 @@ fn run_kaggle_build_cmd(
         ("data", args.data_path.as_deref()),
     ] {
         if let Some(s) = val {
-            if is_btc_pow_request(s) {
+            if is_btc_pow_request(s) || is_autonomous_evolution_request(s) {
                 return Err(format!(
-                    "refusing to run cryptocurrency/PoW workload on Kaggle (matched --{field}; Kaggle AUP prohibits crypto mining). Use local `swarm-sort btc-pow` instead."
+                    "refusing to run local-only PoW/autonomous-evolution workload on Kaggle (matched --{field}; Kaggle AUP prohibits crypto mining). Use local `swarm-sort evolve` or `swarm-sort btc-pow` instead."
                 ));
             }
         }
@@ -1805,6 +1852,199 @@ fn run_btc_evolve_cmd(
     Ok(())
 }
 
+fn run_autonomous_evolve_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(), String> {
+    let state_dir = if args.state_dir_explicit {
+        PathBuf::from(&args.state_dir)
+    } else if args.out_dir_explicit {
+        PathBuf::from(&args.out_dir)
+    } else {
+        PathBuf::from(&args.state_dir)
+    };
+    let blocks_per_gen = if matches!(args.mode, CommandMode::Evolve) {
+        args.btc_blocks.max(1)
+    } else {
+        args.btc_blocks.min(2).max(1)
+    };
+    let cfg = AutonomousConfig {
+        generations: args.generations.max(1),
+        state_dir: state_dir.clone(),
+        difficulty_bits: args.difficulty_bits.clamp(4, 20),
+        blocks_per_gen,
+        live_research: args.live_research && !args.offline,
+        seed: args.seed,
+        verbose: args.verbose,
+    };
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v1.0.0 — Autonomous Continuously Evolving Recursive AI System");
+    println!("  (Zero-Leakage Unseen Validation | GroMo + NEAT + Avalanche + Shinka + SwarmSort)");
+    println!("==========================================================================");
+    println!(
+        "  Config     : gens={} | state_dir={} | btc_diff={}b | blocks/gen={} | live_research={} | seed={}",
+        cfg.generations,
+        cfg.state_dir.display(),
+        cfg.difficulty_bits,
+        cfg.blocks_per_gen,
+        cfg.live_research,
+        cfg.seed
+    );
+    println!("--------------------------------------------------------------------------");
+
+    let rep = run_autonomous_evolution(&cfg, pool)?;
+
+    println!(
+        "  [Tier-0 Genesis Block #0] {} | lz={} bits (target=32) | {}",
+        if rep.genesis_verified { "PASS" } else { "FAIL" },
+        rep.genesis_leading_zero_bits,
+        rep.genesis_hash
+    );
+    println!(
+        "  [Persistence] {} -> Executing Generations {}..={} (total history: {} gens)",
+        if rep.resumed_from_generation > 0 {
+            format!("RESUMED from Gen {}", rep.resumed_from_generation)
+        } else {
+            "FRESH INIT (Gen 0)".to_string()
+        },
+        rep.start_generation,
+        rep.end_generation,
+        rep.ledger.generation_history.len()
+    );
+
+    for gr in &rep.generation_reports {
+        let s = &gr.record.unseen_scores;
+        println!("\n  ------------------------------------------------------------------------");
+        println!(
+            "  [GENERATION {}] elapsed={:.1}ms | promoted={}/{} | composite_unseen={:.4} | novel_unseen={:.1}%",
+            gr.generation,
+            gr.record.elapsed_ms,
+            gr.record.promotions_accepted,
+            gr.record.experiments_tested,
+            s.composite_unseen_score,
+            gr.novel_scores.mean_novel_acc * 100.0
+        );
+        println!("    Diagnosed Limitations:");
+        for d in gr.diagnoses.iter().take(4) {
+            println!(
+                "      - {:<26} [sev={:.2}] -> {}",
+                d.kind.name(),
+                d.severity,
+                d.evidence
+            );
+        }
+        if !gr.research_brief.directives.is_empty() {
+            println!(
+                "    Self-Directed Research Directives (live={}):",
+                gr.research_brief.live_research_used
+            );
+            for dir in &gr.research_brief.directives {
+                println!(
+                    "      * [{}] op={} (prio={:.2}) — {}",
+                    dir.domain, dir.operator, dir.priority, dir.research_source
+                );
+            }
+        }
+        println!("    Experiment Arena (Tier-0 Inner-Val Ratchet; Unseen Holdout Read-Only):");
+        for ao in &gr.arena_outcomes {
+            let tag = if ao.promoted { "PROMOTE" } else { "REJECT " };
+            println!(
+                "      [{tag}] {:<9} | {:<28} | {:<26} | {}",
+                ao.domain, ao.candidate_name, ao.operator, ao.detail
+            );
+        }
+        println!(
+            "    Fresh Novel Challenge : manifold={:.1}% | bitlogic={:.1}% | waveforms={:.1}% | btc_r4={:.1}% | mean={:.1}%",
+            gr.novel_scores.manifold_acc * 100.0,
+            gr.novel_scores.bitlogic_acc * 100.0,
+            gr.novel_scores.waveforms_acc * 100.0,
+            gr.novel_scores.btc_r4_acc * 100.0,
+            gr.novel_scores.mean_novel_acc * 100.0
+        );
+        println!(
+            "    Bitcoin 64-Round Mine : {} verified block(s) @ {}-bit | org avg {:.0} ({:.0} H/s) vs BF {:.0} ({:.0} H/s)",
+            gr.discovered_blocks.len(),
+            cfg.difficulty_bits,
+            s.full64_avg_attempts,
+            s.full64_hashes_per_sec,
+            s.full64_bf_avg_attempts,
+            s.full64_bf_hashes_per_sec
+        );
+        if args.verbose {
+            for b in &gr.discovered_blocks {
+                println!(
+                    "      Block #{} | lz={} | target={} | nonce={} | hash={}",
+                    b.height,
+                    b.leading_zero_bits,
+                    if b.meets_compact_target { "PASS" } else { "FAIL" },
+                    b.valid_nonce,
+                    b.pow_hash_hex
+                );
+            }
+        }
+    }
+
+    println!("\n==========================================================================");
+    println!("  CROSS-GENERATION UNSEEN BENCHMARK PROGRESSION (Zero-Leakage Holdouts)");
+    println!("==========================================================================");
+    println!(
+        "  {:>3} | {:>8} | {:>8} | {:>9} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7} | {:>9}",
+        "Gen", "Manifold", "BitLogic", "Waveforms", "BTC_NN", "BTC_NEAT", "Shinka", "AvForg", "Novel", "Composite"
+    );
+    println!("  ------------------------------------------------------------------------");
+    for rec in &rep.ledger.generation_history {
+        let s = &rec.unseen_scores;
+        println!(
+            "  {:>3} | {:>7.1}% | {:>7.1}% | {:>8.1}% | {:>7.1}% | {:>7.1}% | {:>7.2}x | {:>6.1}% | {:>6.1}% | {:>9.4}",
+            rec.generation,
+            s.manifold_unseen_acc * 100.0,
+            s.bitlogic_unseen_acc * 100.0,
+            s.waveforms_unseen_acc * 100.0,
+            s.btc_r4_neural_unseen_acc * 100.0,
+            s.btc_r4_neat_unseen_acc * 100.0,
+            s.shinka_unseen_enrichment,
+            s.avalanche_avg_forgetting * 100.0,
+            rec.novel_unseen_acc * 100.0,
+            s.composite_unseen_score
+        );
+    }
+
+    println!("\n  [Recursive MetaEvolutionPolicy (UCB1 Operator Ledger)]");
+    let mp = &rep.ledger.meta_policy;
+    println!(
+        "    Hyperparams : gromo_add={} | ewc_lambda={:.2} | neat_gens={} | shinka_iters={} | swarm_passes={} | pref={}",
+        mp.gromo_add_neurons,
+        mp.ewc_lambda,
+        mp.neat_gens_per_cycle,
+        mp.shinka_iters_per_cycle,
+        mp.swarm_passes,
+        mp.preferred_general_family.name()
+    );
+    let total_trials = mp.total_trials();
+    for st in &mp.operator_stats {
+        println!(
+            "    - {:<26} | tries={:>2} | wins={:>2} ({:>5.1}%) | gain={:>+7.4} | ucb1={:.4}",
+            st.name,
+            st.attempts,
+            st.verified_wins,
+            st.win_rate() * 100.0,
+            st.total_unseen_gain,
+            st.ucb1_score(total_trials)
+        );
+    }
+
+    println!("\n  ------------------------------------------------------------------------");
+    println!("  Verdict       : {}", rep.honest_verdict);
+    println!("  Total Runtime : {:.1} ms", rep.total_elapsed_ms);
+    println!("  State Dir     : {}", rep.state_dir.display());
+    println!(
+        "  Artifacts     : knowledge_ledger.json, unseen_benchmark_report.md, gen_{:04}/generation_report.json,",
+        rep.end_generation
+    );
+    println!("                  manifold_champion.json, bitlogic_champion.json, waveforms_champion.json,");
+    println!("                  btc_champion_model.json, neat_champion_genome.json, shinka_archive.json");
+    println!("==========================================================================");
+    Ok(())
+}
+
 fn run_native_vector(
     family: ModelFamily,
     task: &TaskKind,
@@ -2202,9 +2442,9 @@ fn main() {
                 .request
                 .as_deref()
                 .unwrap_or("build a GPU-accelerated sparse MoE classifier on Kaggle");
-            if is_btc_pow_request(req) {
+            if is_btc_pow_request(req) || is_autonomous_evolution_request(req) {
                 return fail_exit(
-                    "Bitcoin PoW / SHA-256 mining workloads are strictly local-only and never pushed to Kaggle — run `swarm-sort btc-pow` locally instead.",
+                    "Bitcoin PoW / autonomous recursive evolution workloads are strictly local-only and never pushed to Kaggle — run `swarm-sort evolve` or `swarm-sort btc-pow` locally instead.",
                 );
             }
             let dossier = if args.live_research {
@@ -2217,6 +2457,7 @@ fn main() {
             };
             run_kaggle_build_cmd(req, None, dossier.as_ref(), &args, &pool)
         }
+        CommandMode::Evolve => run_autonomous_evolve_cmd(&args, &pool),
         CommandMode::BtcPow => run_btc_pow_cmd(None, None, &args, &pool),
         CommandMode::BtcEvolve => run_btc_evolve_cmd(None, &args, &pool),
         CommandMode::Predict => run_predict(&args),
@@ -2375,6 +2616,8 @@ fn main() {
 
                 if let ResolvedPlan::KaggleGpu { arch } = bp.plan {
                     run_kaggle_build_cmd(req, Some(arch), dossier.as_ref(), &args, &pool)
+                } else if let ResolvedPlan::AutonomousEvolution = bp.plan {
+                    run_autonomous_evolve_cmd(&args, &pool)
                 } else if let ResolvedPlan::BtcEvolveOrganism = bp.plan {
                     run_btc_evolve_cmd(dossier.as_ref(), &args, &pool)
                 } else if let ResolvedPlan::BtcPowModel { family } = bp.plan {
@@ -2444,7 +2687,8 @@ fn main() {
                             }
                             ResolvedPlan::KaggleGpu { .. }
                             | ResolvedPlan::BtcPowModel { .. }
-                            | ResolvedPlan::BtcEvolveOrganism => {}
+                            | ResolvedPlan::BtcEvolveOrganism
+                            | ResolvedPlan::AutonomousEvolution => {}
                         }
                     }
 
@@ -2475,6 +2719,9 @@ fn main() {
                         }
                         ResolvedPlan::BtcEvolveOrganism => {
                             run_btc_evolve_cmd(dossier.as_ref(), &args, &pool)
+                        }
+                        ResolvedPlan::AutonomousEvolution => {
+                            run_autonomous_evolve_cmd(&args, &pool)
                         }
                     }
                 }

@@ -8,7 +8,9 @@
 //! pairwise layer grafting, and full JSON save/load for live `predict` inference.
 
 use crate::dataset::{Dataset, Sample};
-use crate::providers::{extract_json_number_for_key, extract_json_string_for_key};
+use crate::providers::{
+    extract_json_bool_for_key, extract_json_number_for_key, extract_json_string_for_key,
+};
 use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2985,12 +2987,31 @@ impl NeuralModel {
         out
     }
 
-    /// Loads a previously exported `NeuralModel` from JSON for live `predict` inference.
+    /// Loads a previously exported `NeuralModel` from JSON for live `predict` inference,
+    /// strictly rejecting non-finite weights/biases/stats, out-of-range dimensions,
+    /// truncated tensor arrays, and family/frontend dimension mismatches.
     pub fn from_json(raw: &str) -> Result<Self, String> {
-        let family_str = extract_json_string_for_key(raw, "family").unwrap_or_else(|| "mlp".to_string());
+        let parse_dim = |val: Option<f64>, field: &str, min_v: usize, max_v: usize| -> Result<usize, String> {
+            let f = val.ok_or_else(|| format!("model JSON missing '{field}'"))?;
+            if !f.is_finite() || f < (min_v as f64) || f > (max_v as f64) {
+                return Err(format!("model JSON has invalid '{field}': {f}"));
+            }
+            Ok(f.round() as usize)
+        };
+
+        let family_str =
+            extract_json_string_for_key(raw, "family").unwrap_or_else(|| "mlp".to_string());
         let family = ModelFamily::from_str(&family_str)?;
-        let id = extract_json_number_for_key(raw, "id").unwrap_or(0.0) as usize;
-        let generation = extract_json_number_for_key(raw, "generation").unwrap_or(0.0) as usize;
+        let id = match extract_json_number_for_key(raw, "id") {
+            Some(f) if f.is_finite() && (0.0..=1_000_000_000.0).contains(&f) => f.round() as usize,
+            Some(f) => return Err(format!("model JSON has invalid 'id': {f}")),
+            None => 0,
+        };
+        let generation = match extract_json_number_for_key(raw, "generation") {
+            Some(f) if f.is_finite() && (0.0..=1_000_000_000.0).contains(&f) => f.round() as usize,
+            Some(f) => return Err(format!("model JSON has invalid 'generation': {f}")),
+            None => 0,
+        };
 
         let layers_sec = extract_json_bracket_section(raw, "\"layers\"", '[', ']')
             .ok_or("missing \"layers\" array in model JSON")?;
@@ -3000,78 +3021,267 @@ impl NeuralModel {
         }
 
         let mut layers = Vec::with_capacity(layer_objs.len());
-        for obj in layer_objs {
-            let in_dim = extract_json_number_for_key(obj, "in_dim")
-                .ok_or("layer missing in_dim")? as usize;
-            let out_dim = extract_json_number_for_key(obj, "out_dim")
-                .ok_or("layer missing out_dim")? as usize;
+        for (l_idx, obj) in layer_objs.into_iter().enumerate() {
+            let in_dim = parse_dim(extract_json_number_for_key(obj, "in_dim"), "in_dim", 1, 4096)?;
+            let out_dim =
+                parse_dim(extract_json_number_for_key(obj, "out_dim"), "out_dim", 1, 4096)?;
             let act_str = extract_json_string_for_key(obj, "activation")
-                .ok_or("layer missing activation")?;
+                .ok_or_else(|| format!("layer {l_idx} missing activation"))?;
             let act = Activation::from_str(&act_str)
                 .ok_or_else(|| format!("unknown activation '{act_str}'"))?;
-            let residual = obj.contains("\"residual\": true");
+            let residual = extract_json_bool_for_key(obj, "residual").unwrap_or(false);
+            if residual && in_dim != out_dim {
+                return Err(format!(
+                    "layer {l_idx} has residual=true with mismatched dims ({in_dim} != {out_dim})"
+                ));
+            }
             let biases = extract_json_f64_array(obj, "\"biases\"")
-                .ok_or("layer missing biases")?;
+                .ok_or_else(|| format!("layer {l_idx} missing or non-finite biases"))?;
             let weights = extract_json_f64_array(obj, "\"weights\"")
-                .ok_or("layer missing weights")?;
+                .ok_or_else(|| format!("layer {l_idx} missing or non-finite weights"))?;
+            let expected_w = out_dim
+                .checked_mul(in_dim)
+                .ok_or_else(|| format!("layer {l_idx} weight size overflow"))?;
+            if weights.len() != expected_w {
+                return Err(format!(
+                    "layer {l_idx} weight length mismatch: got {}, expected {} ({out_dim}x{in_dim})",
+                    weights.len(),
+                    expected_w
+                ));
+            }
+            if biases.len() != out_dim {
+                return Err(format!(
+                    "layer {l_idx} bias length mismatch: got {}, expected {out_dim}",
+                    biases.len()
+                ));
+            }
             layers.push(Layer::from_parts(in_dim, out_dim, weights, biases, act, residual));
         }
 
+        // Verify chained layer dimensions match across all consecutive dense layers.
+        for (idx, pair) in layers.windows(2).enumerate() {
+            if pair[0].out_dim != pair[1].in_dim {
+                return Err(format!(
+                    "layer dimension chain mismatch between layer {idx} (out={}) and layer {} (in={})",
+                    pair[0].out_dim,
+                    idx + 1,
+                    pair[1].in_dim
+                ));
+            }
+        }
+
         let moe = if let Some(moe_sec) = extract_json_bracket_section(raw, "\"moe\"", '{', '}') {
-            let in_dim = extract_json_number_for_key(moe_sec, "in_dim").ok_or("moe missing in_dim")? as usize;
-            let out_dim = extract_json_number_for_key(moe_sec, "out_dim").ok_or("moe missing out_dim")? as usize;
-            let act_str = extract_json_string_for_key(moe_sec, "activation").unwrap_or_else(|| "gelu".to_string());
-            let act = Activation::from_str(&act_str).unwrap_or(Activation::Gelu);
-            let gate_w = extract_json_f64_array(moe_sec, "\"gate_w\"").ok_or("moe missing gate_w")?;
-            let gate_b = extract_json_f64_array(moe_sec, "\"gate_b\"").ok_or("moe missing gate_b")?;
+            let in_dim = parse_dim(extract_json_number_for_key(moe_sec, "in_dim"), "moe.in_dim", 1, 4096)?;
+            let out_dim = parse_dim(extract_json_number_for_key(moe_sec, "out_dim"), "moe.out_dim", 1, 4096)?;
+            let act_str = extract_json_string_for_key(moe_sec, "activation")
+                .unwrap_or_else(|| "gelu".to_string());
+            let act = Activation::from_str(&act_str)
+                .ok_or_else(|| format!("unknown moe activation '{act_str}'"))?;
+            let gate_w = extract_json_f64_array(moe_sec, "\"gate_w\"")
+                .ok_or("moe missing or non-finite gate_w")?;
+            let gate_b = extract_json_f64_array(moe_sec, "\"gate_b\"")
+                .ok_or("moe missing or non-finite gate_b")?;
             let exp_sec = extract_json_bracket_section(moe_sec, "\"experts\"", '[', ']')
                 .ok_or("moe missing experts")?;
             let mut expert_w = Vec::new();
             let mut expert_b = Vec::new();
-            for e_obj in split_top_level_objects(exp_sec) {
-                expert_w.push(extract_json_f64_array(e_obj, "\"weights\"").ok_or("expert missing weights")?);
-                expert_b.push(extract_json_f64_array(e_obj, "\"biases\"").ok_or("expert missing biases")?);
+            for (e_idx, e_obj) in split_top_level_objects(exp_sec).into_iter().enumerate() {
+                let ew = extract_json_f64_array(e_obj, "\"weights\"")
+                    .ok_or_else(|| format!("moe expert {e_idx} missing or non-finite weights"))?;
+                let eb = extract_json_f64_array(e_obj, "\"biases\"")
+                    .ok_or_else(|| format!("moe expert {e_idx} missing or non-finite biases"))?;
+                let expected_ew = out_dim
+                    .checked_mul(in_dim)
+                    .ok_or("moe expert weight size overflow")?;
+                if ew.len() != expected_ew {
+                    return Err(format!(
+                        "moe expert {e_idx} weights length {} != expected {}",
+                        ew.len(),
+                        expected_ew
+                    ));
+                }
+                if eb.len() != out_dim {
+                    return Err(format!(
+                        "moe expert {e_idx} biases length {} != expected {out_dim}",
+                        eb.len()
+                    ));
+                }
+                expert_w.push(ew);
+                expert_b.push(eb);
             }
-            Some(MoeFrontend::from_parts(in_dim, out_dim, act, gate_w, gate_b, expert_w, expert_b))
+            let num_experts = expert_w.len();
+            if num_experts == 0 {
+                return Err("moe has zero experts".to_string());
+            }
+            if let Some(decl_n) = extract_json_number_for_key(moe_sec, "num_experts") {
+                if !decl_n.is_finite() || decl_n.round() as usize != num_experts {
+                    return Err("moe num_experts does not match experts array length".to_string());
+                }
+            }
+            let expected_gw = num_experts
+                .checked_mul(in_dim)
+                .ok_or("moe gate_w size overflow")?;
+            if gate_w.len() != expected_gw || gate_b.len() != num_experts {
+                return Err(format!(
+                    "moe router shape mismatch: gate_w={}, gate_b={}, expected {expected_gw}/{num_experts}",
+                    gate_w.len(),
+                    gate_b.len()
+                ));
+            }
+            Some(MoeFrontend::from_parts(
+                in_dim, out_dim, act, gate_w, gate_b, expert_w, expert_b,
+            ))
         } else {
             None
         };
 
         let conv1d = if let Some(c_sec) = extract_json_bracket_section(raw, "\"conv1d\"", '{', '}') {
-            let seq_len = extract_json_number_for_key(c_sec, "seq_len").ok_or("conv1d missing seq_len")? as usize;
-            let num_filters = extract_json_number_for_key(c_sec, "num_filters").ok_or("conv1d missing num_filters")? as usize;
-            let kernel_size = extract_json_number_for_key(c_sec, "kernel_size").ok_or("conv1d missing kernel_size")? as usize;
-            let weights = extract_json_f64_array(c_sec, "\"weights\"").ok_or("conv1d missing weights")?;
-            let biases = extract_json_f64_array(c_sec, "\"biases\"").ok_or("conv1d missing biases")?;
-            Some(Conv1dFrontend::from_parts(seq_len, num_filters, kernel_size, weights, biases))
+            let seq_len = parse_dim(extract_json_number_for_key(c_sec, "seq_len"), "conv1d.seq_len", 1, 4096)?;
+            let num_filters = parse_dim(extract_json_number_for_key(c_sec, "num_filters"), "conv1d.num_filters", 1, 512)?;
+            let kernel_size = parse_dim(extract_json_number_for_key(c_sec, "kernel_size"), "conv1d.kernel_size", 1, 256)?;
+            if seq_len < kernel_size {
+                return Err(format!(
+                    "conv1d seq_len ({seq_len}) < kernel_size ({kernel_size})"
+                ));
+            }
+            let weights = extract_json_f64_array(c_sec, "\"weights\"")
+                .ok_or("conv1d missing or non-finite weights")?;
+            let biases = extract_json_f64_array(c_sec, "\"biases\"")
+                .ok_or("conv1d missing or non-finite biases")?;
+            let expected_w = num_filters
+                .checked_mul(kernel_size)
+                .ok_or("conv1d weight size overflow")?;
+            if weights.len() != expected_w || biases.len() != num_filters {
+                return Err(format!(
+                    "conv1d shape mismatch: weights={}, biases={}, expected {expected_w}/{num_filters}",
+                    weights.len(),
+                    biases.len()
+                ));
+            }
+            Some(Conv1dFrontend::from_parts(
+                seq_len,
+                num_filters,
+                kernel_size,
+                weights,
+                biases,
+            ))
         } else {
             None
         };
 
-        let input_dim = extract_json_number_for_key(raw, "input_dim")
-            .map(|v| v as usize)
-            .unwrap_or_else(|| {
-                if let Some(m) = &moe {
-                    m.in_dim
-                } else if let Some(c) = &conv1d {
-                    c.seq_len
-                } else {
-                    layers[0].in_dim
+        let input_dim = if raw.contains("\"input_dim\"") {
+            parse_dim(extract_json_number_for_key(raw, "input_dim"), "input_dim", 1, 4096)?
+        } else if let Some(m) = &moe {
+            m.in_dim
+        } else if let Some(c) = &conv1d {
+            c.seq_len
+        } else {
+            layers[0].in_dim
+        };
+
+        let num_classes = if raw.contains("\"num_classes\"") {
+            parse_dim(extract_json_number_for_key(raw, "num_classes"), "num_classes", 1, 1024)?
+        } else {
+            layers.last().map_or(0, |l| l.out_dim)
+        };
+        if layers.last().map_or(0, |l| l.out_dim) != num_classes {
+            return Err(format!(
+                "output layer out_dim ({}) != num_classes ({num_classes})",
+                layers.last().map_or(0, |l| l.out_dim)
+            ));
+        }
+
+        // Strict family <-> frontend <-> first-layer consistency verification.
+        match family {
+            ModelFamily::Moe => {
+                if conv1d.is_some() {
+                    return Err(
+                        "model family is 'moe' but JSON contains unexpected \"conv1d\" frontend"
+                            .to_string(),
+                    );
                 }
-            });
-        let num_classes = extract_json_number_for_key(raw, "num_classes")
-            .map(|v| v as usize)
-            .unwrap_or_else(|| layers.last().map_or(0, |l| l.out_dim));
+                let m = moe
+                    .as_ref()
+                    .ok_or("model family is 'moe' but JSON is missing \"moe\" frontend")?;
+                if m.in_dim != input_dim {
+                    return Err(format!(
+                        "moe.in_dim ({}) != input_dim ({input_dim})",
+                        m.in_dim
+                    ));
+                }
+                if layers[0].in_dim != m.out_dim {
+                    return Err(format!(
+                        "moe.out_dim ({}) != layers[0].in_dim ({})",
+                        m.out_dim, layers[0].in_dim
+                    ));
+                }
+            }
+            ModelFamily::Conv1d => {
+                if moe.is_some() {
+                    return Err(
+                        "model family is 'conv1d' but JSON contains unexpected \"moe\" frontend"
+                            .to_string(),
+                    );
+                }
+                let c = conv1d
+                    .as_ref()
+                    .ok_or("model family is 'conv1d' but JSON is missing \"conv1d\" frontend")?;
+                if c.seq_len != input_dim {
+                    return Err(format!(
+                        "conv1d.seq_len ({}) != input_dim ({input_dim})",
+                        c.seq_len
+                    ));
+                }
+                if layers[0].in_dim != c.num_filters * 2 {
+                    return Err(format!(
+                        "conv1d pooled out_dim ({}) != layers[0].in_dim ({})",
+                        c.num_filters * 2,
+                        layers[0].in_dim
+                    ));
+                }
+            }
+            ModelFamily::Mlp => {
+                if moe.is_some() || conv1d.is_some() {
+                    return Err(
+                        "model family is 'mlp' but JSON contains unexpected moe/conv1d frontend"
+                            .to_string(),
+                    );
+                }
+                if layers[0].in_dim != input_dim {
+                    return Err(format!(
+                        "mlp layers[0].in_dim ({}) != input_dim ({input_dim})",
+                        layers[0].in_dim
+                    ));
+                }
+            }
+        }
 
         let class_names = extract_json_string_array(raw, "\"class_names\"")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| (0..num_classes).map(|i| format!("class_{i}")).collect());
-        let norm_mean = extract_json_f64_array(raw, "\"norm_mean\"")
-            .filter(|v| v.len() == input_dim)
-            .unwrap_or_else(|| vec![0.0; input_dim]);
-        let norm_std = extract_json_f64_array(raw, "\"norm_std\"")
-            .filter(|v| v.len() == input_dim)
-            .unwrap_or_else(|| vec![1.0; input_dim]);
+        let norm_mean = if raw.contains("\"norm_mean\"") {
+            let v = extract_json_f64_array(raw, "\"norm_mean\"")
+                .ok_or("model JSON has invalid or non-finite norm_mean")?;
+            if v.len() != input_dim {
+                return Err(format!(
+                    "norm_mean length ({}) != input_dim ({input_dim})",
+                    v.len()
+                ));
+            }
+            v
+        } else {
+            vec![0.0; input_dim]
+        };
+        let norm_std = if raw.contains("\"norm_std\"") {
+            let v = extract_json_f64_array(raw, "\"norm_std\"")
+                .ok_or("model JSON has invalid or non-finite norm_std")?;
+            if v.len() != input_dim || v.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+                return Err("norm_std must match input_dim and contain strictly positive finite values".to_string());
+            }
+            v
+        } else {
+            vec![1.0; input_dim]
+        };
         let lineage = extract_json_string_array(raw, "\"lineage\"").unwrap_or_default();
 
         let hparams = HyperParams {
@@ -3080,6 +3290,15 @@ impl NeuralModel {
             grad_clip: extract_json_number_for_key(raw, "grad_clip").unwrap_or(5.0),
             ..HyperParams::default()
         };
+        if !hparams.lr.is_finite()
+            || hparams.lr < 0.0
+            || !hparams.l2.is_finite()
+            || hparams.l2 < 0.0
+            || !hparams.grad_clip.is_finite()
+            || hparams.grad_clip <= 0.0
+        {
+            return Err("model JSON contains invalid or non-finite hparams".to_string());
+        }
 
         Ok(Self {
             id,
@@ -3233,7 +3452,11 @@ pub fn extract_json_f64_array(json: &str, key_token: &str) -> Option<Vec<f64>> {
         if t.is_empty() {
             continue;
         }
-        vals.push(t.parse::<f64>().ok()?);
+        let v = t.parse::<f64>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        vals.push(v);
     }
     Some(vals)
 }
@@ -3254,6 +3477,23 @@ pub fn extract_json_string_array(json: &str, key_token: &str) -> Option<Vec<Stri
                                 'n' => s.push('\n'),
                                 'r' => s.push('\r'),
                                 't' => s.push('\t'),
+                                'b' => s.push('\u{0008}'),
+                                'f' => s.push('\u{000C}'),
+                                'u' => {
+                                    let mut hex = String::with_capacity(4);
+                                    for _ in 0..4 {
+                                        if let Some(h) = chars.next() {
+                                            hex.push(h);
+                                        }
+                                    }
+                                    if hex.len() == 4 {
+                                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                            if let Some(decoded) = char::from_u32(code) {
+                                                s.push(decoded);
+                                            }
+                                        }
+                                    }
+                                }
                                 other => s.push(other),
                             }
                         }
@@ -3545,5 +3785,67 @@ mod tests {
                 rep.logit_cosine
             );
         }
+    }
+
+    #[test]
+    fn from_json_rejects_nan_inf_weights_and_mismatched_tensor_shapes() {
+        // 1. Rejects NaN / Inf / 1e400 weights on a Relu model cleanly without panicking.
+        let mut rng = Rng::new(17);
+        let mut m = NeuralModel::new_seed(0, 2, 4, 3, Activation::Relu, HyperParams::default(), &mut rng);
+        m.layers[0].weights[0] = f64::NAN;
+        let nan_json = m.to_json();
+        assert!(NeuralModel::from_json(&nan_json).is_err(), "NaN weight must fail from_json");
+
+        let inf_json = nan_json.replace("NaN", "1e400");
+        assert!(NeuralModel::from_json(&inf_json).is_err(), "overflow 1e400 weight must fail from_json");
+
+        // 2. Rejects truncated weight vector cleanly (no OOB panic on inference).
+        let truncated = r#"{
+            "family": "mlp", "input_dim": 2, "num_classes": 2,
+            "norm_mean": [0.0, 0.0], "norm_std": [1.0, 1.0],
+            "layers": [
+                {"in_dim": 2, "out_dim": 3, "activation": "relu", "residual": false, "biases": [0.0, 0.0, 0.0], "weights": [0.1, 0.2]},
+                {"in_dim": 3, "out_dim": 2, "activation": "linear", "residual": false, "biases": [0.0, 0.0], "weights": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]}
+            ]
+        }"#;
+        assert!(NeuralModel::from_json(truncated).is_err(), "truncated weights must fail from_json");
+
+        // 3. Rejects mismatched chained layer dimensions and missing MoE frontend.
+        let bad_chain = r#"{
+            "family": "mlp", "input_dim": 2, "num_classes": 2,
+            "norm_mean": [0.0, 0.0], "norm_std": [1.0, 1.0],
+            "layers": [
+                {"in_dim": 2, "out_dim": 3, "activation": "relu", "residual": false, "biases": [0.0, 0.0, 0.0], "weights": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]},
+                {"in_dim": 4, "out_dim": 2, "activation": "linear", "residual": false, "biases": [0.0, 0.0], "weights": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}
+            ]
+        }"#;
+        assert!(NeuralModel::from_json(bad_chain).is_err(), "mismatched layer chain must fail");
+
+        let missing_moe = r#"{
+            "family": "moe", "input_dim": 2, "num_classes": 2,
+            "norm_mean": [0.0, 0.0], "norm_std": [1.0, 1.0],
+            "layers": [
+                {"in_dim": 2, "out_dim": 2, "activation": "linear", "residual": false, "biases": [0.0, 0.0], "weights": [0.1, 0.2, 0.3, 0.4]}
+            ]
+        }"#;
+        assert!(NeuralModel::from_json(missing_moe).is_err(), "missing moe frontend must fail");
+
+        // 4. Rejects extraneous moe frontend attached to an mlp family (prevents OOB dispatch panic).
+        let extra_moe_on_mlp = r#"{
+            "family": "mlp", "input_dim": 2, "num_classes": 2,
+            "norm_mean": [0.0, 0.0], "norm_std": [1.0, 1.0],
+            "moe": {
+                "in_dim": 4, "out_dim": 1, "num_experts": 1, "activation": "relu",
+                "gate_w": [0.1, 0.2, 0.3, 0.4], "gate_b": [0.0],
+                "experts": [{"w": [0.1, 0.2, 0.3, 0.4], "b": [0.0]}]
+            },
+            "layers": [
+                {"in_dim": 2, "out_dim": 2, "activation": "linear", "residual": false, "biases": [0.0, 0.0], "weights": [0.1, 0.2, 0.3, 0.4]}
+            ]
+        }"#;
+        assert!(
+            NeuralModel::from_json(extra_moe_on_mlp).is_err(),
+            "mlp with extraneous moe frontend must fail from_json"
+        );
     }
 }

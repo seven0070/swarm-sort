@@ -637,8 +637,14 @@ pub fn search_kaggle_datasets(
     if let Some(ft) = file_type {
         cmd.args(["--file-type", ft]);
     }
-    if !query.trim().is_empty() {
-        cmd.args(["-s", query.trim()]);
+    let sanitized_query: String = query
+        .split_whitespace()
+        .map(|tok| tok.trim_start_matches('-'))
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !sanitized_query.is_empty() {
+        cmd.args(["-s", &sanitized_query]);
     }
     let out = cmd
         .output()

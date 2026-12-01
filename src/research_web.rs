@@ -225,10 +225,19 @@ pub fn run_live_research(request: &str, pool: &ProviderPool, timeout_secs: u64) 
         let q3 = hf_query.clone();
         let q4 = hf_query.clone();
         let q5 = hf_query.clone();
+        let skip_kaggle = crate::spec::is_btc_pow_request(request)
+            || crate::spec::is_btc_pow_request(&q4)
+            || crate::spec::is_autonomous_evolution_request(request);
         let h_arxiv = scope.spawn(move || fetch_arxiv_papers(&q1, 5, t).unwrap_or_default());
         let h_hfm = scope.spawn(move || fetch_hf_models(&q2, 5, t).unwrap_or_default());
         let h_hfd = scope.spawn(move || fetch_hf_datasets(&q3, 8, t).unwrap_or_default());
-        let h_kgd = scope.spawn(move || search_kaggle_datasets(&q4, None, 5).unwrap_or_default());
+        let h_kgd = scope.spawn(move || {
+            if skip_kaggle {
+                Vec::new()
+            } else {
+                search_kaggle_datasets(&q4, None, 5).unwrap_or_default()
+            }
+        });
         let h_gh = scope.spawn(move || fetch_github_repos(&q5, 5, t).unwrap_or_default());
         (
             h_arxiv.join().unwrap_or_default(),
@@ -427,6 +436,7 @@ pub fn http_get_public(url: &str, timeout_secs: u64) -> Result<String, String> {
             "swarm-sort/0.4",
             "-w",
             "\n%{http_code}",
+            "--",
             url,
         ])
         .output()

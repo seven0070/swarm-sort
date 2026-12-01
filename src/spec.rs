@@ -84,6 +84,7 @@ pub enum ResolvedPlan {
         family: ModelFamily,
     },
     BtcEvolveOrganism,
+    AutonomousEvolution,
 }
 
 /// Returns `true` when text (a request, slug, dataset ID, or file path) targets
@@ -145,6 +146,33 @@ pub fn is_btc_pow_request(text: &str) -> bool {
     direct_block || has_mine_crypto || has_sha_crypt
 }
 
+/// Returns `true` when a plain-English request asks for the v1.0.0 fully autonomous,
+/// continuously evolving recursive AI system across generations & unseen problems.
+/// Always stays strictly local-only (NEVER routed to Kaggle).
+pub fn is_autonomous_evolution_request(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let direct_trigger = low.contains("continuously evolving")
+        || low.contains("continuous evolution")
+        || low.contains("recursive self-improvement")
+        || low.contains("self-directed research")
+        || low.contains("persistent knowledge retention");
+    if direct_trigger {
+        return true;
+    }
+
+    let signals = [
+        low.contains("recursively improve") || low.contains("recursive improvement"),
+        low.contains("autonomous research") || low.contains("autonomous learning"),
+        low.contains("persistent knowledge") || low.contains("across generations"),
+        low.contains("without requiring human intervention")
+            || low.contains("without human intervention"),
+        low.contains("successive generation") || low.contains("multi-generation"),
+        low.contains("unseen problems") || low.contains("unseen benchmark"),
+        low.contains("fully autonomous") || low.contains("autonomous model-building"),
+    ];
+    signals.iter().filter(|&&b| b).count() >= 2
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelBlueprint {
     pub request: String,
@@ -169,6 +197,18 @@ pub fn plan_blueprint(
         .and_then(|p| Path::new(p).extension())
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
+
+    // Hard Tier-0 Safety Guard (v1.0.0): Fully autonomous multi-generation evolving systems
+    // (including those validating on unseen problems / Bitcoin mining) run strictly locally
+    // via `ResolvedPlan::AutonomousEvolution` and are NEVER routed to Kaggle GPUs.
+    if is_autonomous_evolution_request(request) {
+        return ModelBlueprint {
+            request: request.to_string(),
+            plan: ResolvedPlan::AutonomousEvolution,
+            planned_by: "local-tcb-guard".to_string(),
+            rationale: "Local-only v1.0.0 Autonomous Continuously Evolving Recursive AI System (self-directed research, GroMo/NEAT/Avalanche/ShinkaEvolve/SwarmSort mutation, persistent knowledge ledger, zero-leakage unseen validation including Bitcoin mining; never routed to Kaggle)".to_string(),
+        };
+    }
 
     // Hard Tier-0 Safety Guard: Bitcoin PoW / SHA-256 nonce exploration is ALWAYS local-only
     // and NEVER routed to Kaggle GPUs regardless of backend hints or prompt phrasing.
@@ -623,5 +663,60 @@ mod tests {
             verbose: false,
         };
         assert!(crate::kaggle_bridge::run_kaggle_build(&bad_cfg, None, &pool).is_err());
+    }
+
+    #[test]
+    fn autonomous_evolution_prompts_route_locally_without_breaking_v09_routing() {
+        let pool = ProviderPool::from_env(false, Some(0), 5);
+
+        let v1_prompts = [
+            "Build a fully autonomous, continuously evolving AI model-building system capable of self-directed research, recursive self-improvement, persistent knowledge retention, and validation on unseen problems including Bitcoin mining",
+            "Create a multi-generation autonomous learning system that recursively improves without requiring human intervention on unseen problems on kaggle t4 gpu",
+            "Run continuous evolution with persistent knowledge retention across successive generations including bitcoin mining",
+        ];
+        for req in v1_prompts {
+            let bp = plan_blueprint(
+                req,
+                None,
+                BuildBackend::Kaggle,
+                RequestedArch::Auto,
+                None,
+                None,
+                &pool,
+            );
+            assert!(
+                matches!(bp.plan, ResolvedPlan::AutonomousEvolution),
+                "expected local AutonomousEvolution for '{req}', got {:?}",
+                bp.plan
+            );
+        }
+
+        // Verify v0.9 and v0.8 prompts preserve their exact routing.
+        let v09_bp = plan_blueprint(
+            "build a self-evolving bitcoin PoW organism with GroMo, NEAT, Avalanche and ShinkaEvolve",
+            None,
+            BuildBackend::Auto,
+            RequestedArch::Auto,
+            None,
+            None,
+            &pool,
+        );
+        assert!(matches!(v09_bp.plan, ResolvedPlan::BtcEvolveOrganism));
+
+        let v08_bp = plan_blueprint(
+            "build an AI model to explore Bitcoin proof-of-work headers and nonces",
+            None,
+            BuildBackend::Auto,
+            RequestedArch::Auto,
+            None,
+            None,
+            &pool,
+        );
+        assert!(matches!(
+            v08_bp.plan,
+            ResolvedPlan::BtcPowModel {
+                family: ModelFamily::Moe
+            }
+        ));
     }
 }
