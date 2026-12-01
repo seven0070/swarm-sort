@@ -1,6 +1,24 @@
-# `swarm-sort` (v0.9 — Self-Evolving Bitcoin PoW AI Organism: GroMo + NEAT + Avalanche + ShinkaEvolve, Platonic Reasoning Core, Frontier Inference & Kaggle GPU Bridge)
+# `swarm-sort` (v1.0.0 — Autonomous Continuously Evolving Pure-Rust AI Model-Building System)
 
-A zero-dependency pure-Rust **Swarm Sort** engine (`std`-only) that researches your requested AI topic live across **arXiv**, **Hugging Face Hub**, **GitHub**, and **Kaggle Datasets**, discovers and validates open datasets, runs a **100% local Self-Evolving Bitcoin PoW AI Organism** uniting **GroMo**, **NEAT**, **Avalanche EWC+Replay**, and **ShinkaEvolve**, measures **Platonic representation alignment**, runs a **weight-tied looped small reasoning core with entropy-gated external tools**, and builds, quantizes, and serves complete trained AI models — locally in pure Rust, via synthesized **Python/Rust Code Factory**, or on **Kaggle Cloud GPUs (`NvidiaTeslaT4` T4 × 2 / `TpuV5E8`)**.
+A 100% zero-dependency pure-Rust (`std`-only) **Autonomous Recursive AI Model-Building System** capable of self-directed research, empirical limitation diagnosis, independent multi-domain experimentation, architectural mutation (`Mlp` / `Moe` / `Conv1d`), recursive meta-learning (`MetaEvolutionPolicy` UCB1), persistent cross-generation & multi-process knowledge retention (`--state-dir`), and strict zero-leakage independent unseen validation including **100% local Bitcoin PoW mining** — alongside **GroMo**, **NEAT**, **Avalanche EWC+Replay**, **ShinkaEvolve**, **Platonic representation alignment**, **weight-tied looped reasoning**, and the **Kaggle Cloud GPU Bridge**.
+
+## What `v1.0.0` Adds
+
+1. **Autonomous Multi-Generation Closed-Loop Engine (`evolve` / `autonomous`, `src/autonomous_loop.rs`)**
+   - Executes continuous generations (`Gen 1 → Gen N`, resuming seamlessly across separate CLI invocations via `--state-dir`) through a closed scientific loop: **Inner-Val Self-Diagnosis → Self-Directed Research → Independent Experiment Arena → Strict Tier-0 Inner-Val Ratchet → Recursive Meta-Policy Adaptation → Read-Only Unseen Validation → Atomic Disk Persistence**.
+   - Enforces a local-only routing guard (`ResolvedPlan::AutonomousEvolution` in `src/spec.rs`) so autonomous runs involving Bitcoin mining never route to Kaggle GPUs.
+2. **Strict Zero-Leakage Independent Unseen Benchmark Suite (`src/unseen_bench.rs`)**
+   - All model selection, promotion ratcheting, diagnosis, research memory, and MetaEvolutionPolicy updates read strictly from inner-validation splits (`inner_val`).
+   - Evaluates promoted champions strictly read-only on untouched holdout sets across 4 domains (`Spirals`, `BitLogic`, `Waveforms`, and `Bitcoin R=4 PoW`) plus a **Fresh Per-Generation Novel Unseen Challenge** (and fresh unseen full 64-round regtest block headers at `height = 10_000 + gen * 1000`).
+   - Enforces **mathematical nonce-space disjointness** for Bitcoin PoW: all training, inner-validation, Avalanche continual learning, and ShinkaEvolve evolution nonces satisfy `(nonce & 0x8000_0000) == 0`, while read-only Independent Unseen Validation nonces satisfy `(nonce & 0x8000_0000) != 0` (0% overlap by construction).
+3. **Self-Diagnosis & Self-Directed Research Engine (`src/self_research.rs`)**
+   - Ranks genuine empirical limitations (`WaveformTemporalGap`, `ManifoldUnderfitting`, `ManifoldOverfitting`, `BitLogicNonlinearityGap`, `BtcReducedRoundCeiling`, `CatastrophicForgetting`, `SearchPolicySelectivityGap`) and always reports `Full64CryptographicWall` honestly.
+   - Consults persistent `research_memory` to avoid repeating recently failed hypotheses and emits targeted `ExperimentDirective`s (e.g., autonomously mutating flat `Waveforms` MLPs into shift-invariant `Conv1d`).
+4. **Persistent Cross-Generation Knowledge Ledger & Recursive `MetaEvolutionPolicy` (`src/knowledge_store.rs`)**
+   - Tracks UCB1 statistics over all 7 evolution operators (`gromo_svd_growth`, `arch_mutate_moe`, `arch_mutate_conv1d`, `arch_mutate_residual_mlp`, `neat_topology_continuation`, `avalanche_ewc_replay`, `shinka_policy_continuation`) and adapts `gromo_add_neurons`, `ewc_lambda`, `neat_gens_per_cycle`, `shinka_iters_per_cycle`, `swarm_passes`, and `preferred_general_family` recursively across generations.
+   - Persists `knowledge_ledger.json`, `manifold_champion.json`, `bitlogic_champion.json`, `waveforms_champion.json`, `btc_champion_model.json`, `neat_champion_genome.json`, `shinka_archive.json`, `gen_NNNN/generation_report.json`, and `unseen_benchmark_report.md` to `--state-dir`.
+5. **True Multi-Process Continuation (`src/neat.rs` & `src/shinka_evolve.rs`)**
+   - Adds strict validated `NeatGenome::from_json` + `NeatEngine::evolve_from_seed` and `ShinkaArchive::from_json` + `ShinkaEngine::evolve_continuing` so subsequent CLI invocations resume directly from the exact persisted topology, innovation markers, and multi-island program archive.
 
 ## What `v0.9.0` Adds
 
@@ -41,8 +59,15 @@ A zero-dependency pure-Rust **Swarm Sort** engine (`std`-only) that researches y
 ## Quick Start
 
 ```bash
-# Run all unit tests (GroMo, NEAT, Avalanche CL, ShinkaEvolve, Bitcoin PoW/SHA-256, Platonic CKA/mKNN, Looped Reasoning Core & Bridge)
+# Run all unit & integration tests (v1.0.0 autonomous evolution, zero-leakage unseen benchmarks, persistence, GroMo, NEAT, Avalanche, ShinkaEvolve, Bitcoin PoW, Platonic & Bridge)
 cargo test
+
+# 0. Run v1.0.0 Autonomous Multi-Generation Self-Evolving AI System (persists & resumes across separate runs!)
+cargo run --release -- evolve --generations 3 --difficulty-bits 12 --blocks 2 --offline --state-dir out/autonomous_swarm
+# Resume seamlessly from Gen 3 -> Gen 4 & Gen 5 reloading all persisted champions, NEAT genome, ShinkaArchive & MetaPolicy:
+cargo run --release -- evolve --generations 2 --difficulty-bits 12 --blocks 2 --offline --state-dir out/autonomous_swarm
+# Or trigger via natural-language request (strictly guarded to local AutonomousEvolution, never Kaggle):
+cargo run --release -- build --request "Build a fully autonomous, continuously evolving AI model-building system with self-directed research, recursive self-improvement, persistent knowledge retention, and validation on unseen problems including Bitcoin mining" --offline
 
 # 0a. Run v0.9 Self-Evolving Bitcoin PoW AI Organism (100% local: GroMo + NEAT + Avalanche + ShinkaEvolve)
 cargo run --release -- btc-evolve --difficulty-bits 12 --blocks 3 --offline --out-dir out/btc_evolve_model

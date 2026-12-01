@@ -21,7 +21,7 @@ use crate::btc_pow::{
     compact_bits_to_target, encode_header_nonce_features, hash_internal_to_display_hex,
     sha256_header_reduced_rounds, BlockHeader, DiscoveredBlock,
 };
-use crate::model::NeuralModel;
+use crate::model::{extract_json_bracket_section, split_top_level_objects, NeuralModel};
 use crate::neat::NeatGenome;
 use crate::providers::{
     extract_json_number_for_key, extract_json_string_for_key, json_escape, ModelRoute, ProviderId,
@@ -279,7 +279,7 @@ impl ShinkaArchive {
 
     pub fn allocate_id(&mut self) -> usize {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -350,7 +350,8 @@ impl ShinkaArchive {
         }
 
         let parent_idx = ranked[picked_pos];
-        island[parent_idx].children_spawned += 1;
+        island[parent_idx].children_spawned =
+            island[parent_idx].children_spawned.saturating_add(1);
         let parent = island[parent_idx].clone();
 
         let mut inspirations = Vec::new();
@@ -368,12 +369,12 @@ impl ShinkaArchive {
         mut candidate: SearchPolicyProgram,
         parent_score: Option<f64>,
     ) -> AdmissionOutcome {
-        self.total_evaluated += 1;
+        self.total_evaluated = self.total_evaluated.saturating_add(1);
         let island_idx = candidate.island_id % self.num_islands;
         candidate.island_id = island_idx;
 
         if candidate.full64_blocks_verified == 0 || !candidate.combined_score.is_finite() {
-            self.rejected_low_score += 1;
+            self.rejected_low_score = self.rejected_low_score.saturating_add(1);
             return AdmissionOutcome::RejectedLowScore;
         }
 
@@ -393,7 +394,7 @@ impl ShinkaArchive {
 
         // Strict behavioral novelty check: reject near-duplicates unless strictly setting a new record.
         if min_dist < self.novelty_threshold && candidate.combined_score <= best_score + 1e-3 {
-            self.rejected_duplicates += 1;
+            self.rejected_duplicates = self.rejected_duplicates.saturating_add(1);
             return AdmissionOutcome::RejectedDuplicateBehavior;
         }
 
@@ -419,7 +420,7 @@ impl ShinkaArchive {
             return AdmissionOutcome::AdmittedParetoNovel;
         }
 
-        self.rejected_low_score += 1;
+        self.rejected_low_score = self.rejected_low_score.saturating_add(1);
         AdmissionOutcome::RejectedLowScore
     }
 
@@ -456,7 +457,7 @@ impl ShinkaArchive {
                 migrant.children_spawned = 0;
                 migrant.notes = format!("migrated from island {} ({})", src_idx, migrant.notes);
                 self.islands[dst_idx].push(migrant);
-                self.migrations_count += 1;
+                self.migrations_count = self.migrations_count.saturating_add(1);
                 migrated += 1;
             }
         }
@@ -481,6 +482,10 @@ impl ShinkaArchive {
         out.push_str("{\n");
         out.push_str("  \"archive_type\": \"shinka_evolve_multi_island\",\n");
         out.push_str(&format!("  \"num_islands\": {},\n", self.num_islands));
+        out.push_str(&format!(
+            "  \"novelty_threshold\": {:.6},\n",
+            self.novelty_threshold
+        ));
         out.push_str(&format!("  \"total_archived\": {},\n", self.total_archived()));
         out.push_str(&format!("  \"total_evaluated\": {},\n", self.total_evaluated));
         out.push_str(&format!("  \"migrations_count\": {},\n", self.migrations_count));
@@ -560,6 +565,10 @@ impl ShinkaArchive {
                     p.novelty_distance
                 ));
                 out.push_str(&format!(
+                    "          \"children_spawned\": {},\n",
+                    p.children_spawned
+                ));
+                out.push_str(&format!(
                     "          \"proposed_by\": \"{}\",\n",
                     json_escape(&p.proposed_by)
                 ));
@@ -572,6 +581,148 @@ impl ShinkaArchive {
         out.push_str("  ]\n");
         out.push_str("}\n");
         out
+    }
+
+    /// Deserializes a [`ShinkaArchive`] from JSON produced by [`ShinkaArchive::to_json`],
+    /// restoring all islands, strictly bounded telemetry counters, `next_id`, and clamping
+    /// every loaded [`SearchPolicyProgram`] to Tier-0 bounds.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let parse_bounded = |src: &str, key: &str, max_v: f64, default: Option<usize>| -> Result<usize, String> {
+            match extract_json_number_for_key(src, key) {
+                Some(v) if v.is_finite() && (0.0..=max_v).contains(&v) => Ok(v.round() as usize),
+                Some(v) => Err(format!("shinka archive JSON field '{key}' out of bounds: {v}")),
+                None => default.ok_or_else(|| format!("shinka archive JSON missing '{key}'")),
+            }
+        };
+
+        let num_islands_f = extract_json_number_for_key(json, "num_islands")
+            .ok_or_else(|| "shinka archive JSON missing 'num_islands'".to_string())?;
+        if !num_islands_f.is_finite() || !(1.0..=8.0).contains(&num_islands_f) {
+            return Err("shinka archive JSON has invalid or out-of-range 'num_islands'".to_string());
+        }
+        let num_islands = num_islands_f.round() as usize;
+        let novelty_threshold = extract_json_number_for_key(json, "novelty_threshold")
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.14)
+            .clamp(0.02, 5.0);
+        let migrations_count = parse_bounded(json, "migrations_count", 1_000_000_000.0, Some(0))?;
+        let rejected_duplicates =
+            parse_bounded(json, "rejected_duplicates", 1_000_000_000.0, Some(0))?;
+        let rejected_low_score =
+            parse_bounded(json, "rejected_low_score", 1_000_000_000.0, Some(0))?;
+        let total_evaluated = parse_bounded(json, "total_evaluated", 1_000_000_000.0, Some(0))?;
+
+        let islands_section = extract_json_bracket_section(json, "\"islands\"", '[', ']')
+            .ok_or_else(|| "shinka archive JSON missing 'islands' array".to_string())?;
+        let mut islands: Vec<Vec<SearchPolicyProgram>> = vec![Vec::new(); num_islands];
+        let mut max_id = 0usize;
+
+        for (fallback_idx, isl_obj) in split_top_level_objects(islands_section)
+            .into_iter()
+            .enumerate()
+        {
+            let island_id = parse_bounded(isl_obj, "island_id", 1_000_000.0, Some(fallback_idx))?
+                % num_islands;
+            let Some(progs_section) = extract_json_bracket_section(isl_obj, "\"programs\"", '[', ']')
+            else {
+                continue;
+            };
+            for p_obj in split_top_level_objects(progs_section) {
+                let id = parse_bounded(p_obj, "id", 1_000_000_000.0, None)?;
+                if id > max_id {
+                    max_id = id;
+                }
+                let generation = parse_bounded(p_obj, "generation", 1_000_000.0, Some(0))?;
+                let parent_id = match extract_json_number_for_key(p_obj, "parent_id") {
+                    Some(v) if v.is_finite() && (0.0..=1_000_000_000.0).contains(&v) => {
+                        Some(v.round() as usize)
+                    }
+                    Some(v) => {
+                        return Err(format!("shinka program 'parent_id' out of bounds: {v}"));
+                    }
+                    None => None,
+                };
+                let name = extract_json_string_for_key(p_obj, "name")
+                    .unwrap_or_else(|| format!("loaded_policy_{id}"));
+                let w_gromo = extract_json_number_for_key(p_obj, "w_gromo").unwrap_or(0.5);
+                let w_neat = extract_json_number_for_key(p_obj, "w_neat").unwrap_or(0.5);
+                let w_bit_balance =
+                    extract_json_number_for_key(p_obj, "w_bit_balance").unwrap_or(0.0);
+                let exploration_eps =
+                    extract_json_number_for_key(p_obj, "exploration_eps").unwrap_or(0.10);
+                let stride_mode = extract_json_string_for_key(p_obj, "stride_mode")
+                    .and_then(|s| StrideMode::from_str(&s))
+                    .unwrap_or(StrideMode::GoldenRatioStride);
+                let batch_size = parse_bounded(p_obj, "batch_size", 1024.0, Some(16))?;
+                let rescore_top_k = parse_bounded(p_obj, "rescore_top_k", 1024.0, Some(4))?;
+                let r4_hit_rate = extract_json_number_for_key(p_obj, "r4_hit_rate")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                let r4_enrichment = extract_json_number_for_key(p_obj, "r4_enrichment")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.5);
+                let full64_hashes_per_sec =
+                    extract_json_number_for_key(p_obj, "full64_hashes_per_sec")
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1e12);
+                let full64_blocks_verified =
+                    parse_bounded(p_obj, "full64_blocks_verified", 1_000_000_000.0, Some(0))?;
+                let combined_score = extract_json_number_for_key(p_obj, "combined_score")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 10.0);
+                let novelty_distance = extract_json_number_for_key(p_obj, "novelty_distance")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 100.0);
+                let children_spawned =
+                    parse_bounded(p_obj, "children_spawned", 1_000_000_000.0, Some(0))?;
+                let proposed_by = extract_json_string_for_key(p_obj, "proposed_by")
+                    .unwrap_or_else(|| "loaded".to_string());
+                let notes = extract_json_string_for_key(p_obj, "notes").unwrap_or_default();
+
+                let mut prog = SearchPolicyProgram {
+                    id,
+                    island_id,
+                    generation,
+                    parent_id,
+                    name,
+                    w_gromo,
+                    w_neat,
+                    w_bit_balance,
+                    exploration_eps,
+                    stride_mode,
+                    batch_size,
+                    rescore_top_k,
+                    notes,
+                    proposed_by,
+                    r4_hit_rate,
+                    r4_enrichment,
+                    full64_hashes_per_sec,
+                    full64_blocks_verified,
+                    combined_score,
+                    behavior_signature: Vec::new(),
+                    novelty_distance,
+                    children_spawned,
+                };
+                prog.clamp_tier0_bounds();
+                islands[island_id].push(prog);
+            }
+        }
+
+        Ok(Self {
+            num_islands,
+            islands,
+            novelty_threshold,
+            migrations_count,
+            rejected_duplicates,
+            rejected_low_score,
+            total_evaluated,
+            next_id: max_id.saturating_add(1),
+        })
     }
 }
 
@@ -657,7 +808,8 @@ impl BehavioralProbes {
         let mut probe_features = Vec::with_capacity(16);
         let mut hdr = r4_template;
         for _ in 0..16 {
-            hdr.nonce = (rng.next_u64() & 0xffff_ffff) as u32;
+            // Restrict probe nonces strictly to the training/evolution half-space (MSB == 0).
+            hdr.nonce = ((rng.next_u64() & 0x7fff_ffff) as u32) & 0x7fff_ffff;
             probe_features.push(encode_header_nonce_features(&hdr));
         }
         let full64_template = BlockHeader::build_candidate_template(9001, 8, seed ^ 0xF064);
@@ -745,7 +897,9 @@ pub fn evaluate_search_policy(
         let mut guard = 0usize;
         while cands.len() < prog.batch_size && guard < prog.batch_size * 8 {
             guard += 1;
-            let nonce = prog.stride_mode.next_nonce(batch_base, r4_step, r4_anchor);
+            // Enforce strict training/evolution nonce half-space (MSB == 0) so evolution
+            // NEVER touches unseen holdout nonces (MSB == 1).
+            let nonce = prog.stride_mode.next_nonce(batch_base, r4_step, r4_anchor) & 0x7fff_ffff;
             r4_step = r4_step.wrapping_add(1);
             if !seen_r4.insert(nonce) {
                 continue;
@@ -850,6 +1004,156 @@ pub fn evaluate_search_policy(
     prog.full64_hashes_per_sec = full64_hps;
     prog.full64_blocks_verified = blocks_verified;
     prog.combined_score = if combined.is_finite() { combined } else { 0.0 };
+}
+
+/// Evaluates a [`SearchPolicyProgram`] strictly on the **Independent Unseen Nonce Half-Space**
+/// where every tested nonce satisfies `(nonce & 0x8000_0000) != 0`, guaranteeing mathematical
+/// zero-overlap disjointness from training/evolution nonces `(nonce & 0x7fff_ffff)`.
+///
+/// Returns `(unseen_hit_rate, unseen_enrichment)`.
+pub fn evaluate_policy_on_unseen_nonces(
+    prog: &SearchPolicyProgram,
+    gromo_model: &NeuralModel,
+    neat_champ: &NeatGenome,
+    template: &BlockHeader,
+    unseen_batches: usize,
+    seed: u64,
+) -> (f64, f64) {
+    let mut clamped = prog.clone();
+    clamped.clamp_tier0_bounds();
+
+    let mut r4_rng = Rng::new(
+        seed ^ 0xD00D_8000_0001 ^ (clamped.stride_mode.index() as u64).wrapping_mul(31),
+    );
+    let base_r4 = ((seed as u32).wrapping_mul(1_597_334_677).wrapping_add(13_337)) | 0x8000_0000;
+    let mut r4_hits = 0usize;
+    let mut r4_verified = 0usize;
+    let mut seen_r4: HashSet<u32> = HashSet::new();
+
+    for batch_idx in 0..unseen_batches.max(4) {
+        let batch_base = (base_r4
+            .wrapping_add((batch_idx as u32).wrapping_mul(0x9E37_79B9))
+            ^ (((batch_idx as u32) & 1) << 7))
+            | 0x8000_0000;
+        let mut r4_step = 0u32;
+        let r4_anchor = batch_base;
+        let mut cands: Vec<(u32, f64)> = Vec::with_capacity(clamped.batch_size);
+        let mut guard = 0usize;
+        while cands.len() < clamped.batch_size && guard < clamped.batch_size * 8 {
+            guard += 1;
+            let nonce =
+                clamped.stride_mode.next_nonce(batch_base, r4_step, r4_anchor) | 0x8000_0000;
+            r4_step = r4_step.wrapping_add(1);
+            debug_assert!((nonce & 0x8000_0000) != 0);
+            if !seen_r4.insert(nonce) {
+                continue;
+            }
+            let mut hdr = *template;
+            hdr.nonce = nonce;
+            let feats = encode_header_nonce_features(&hdr);
+            let sc = clamped.score_candidate(&feats, gromo_model, neat_champ);
+            cands.push((nonce, sc));
+        }
+
+        cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if r4_rng.next_f64() < clamped.exploration_eps && cands.len() > 1 {
+            let pick = 1 + r4_rng.usize_range(cands.len() - 1);
+            cands.swap(0, pick);
+        }
+
+        for &(nonce, _) in cands.iter().take(clamped.rescore_top_k) {
+            debug_assert!((nonce & 0x8000_0000) != 0);
+            let mut hdr = *template;
+            hdr.nonce = nonce;
+            let digest = sha256_header_reduced_rounds(&hdr.serialize_80(), 4);
+            r4_verified += 1;
+            if (digest[0] & 0x80) == 0 {
+                r4_hits += 1;
+            }
+        }
+    }
+
+    let hit_rate = if r4_verified > 0 {
+        r4_hits as f64 / r4_verified as f64
+    } else {
+        0.5
+    };
+    let enrichment = hit_rate / 0.5;
+    (hit_rate, enrichment)
+}
+
+/// Evaluates a [`SearchPolicyProgram`] strictly inside the **Inner-Validation Nonce Half-Space**
+/// where every tested nonce satisfies `(nonce & 0x8000_0000) == 0`, guaranteeing zero peeking
+/// at independent unseen holdout nonces (`MSB == 1`) during selection and promotion ratcheting.
+pub fn evaluate_policy_on_inner_val_nonces(
+    prog: &SearchPolicyProgram,
+    gromo_model: &NeuralModel,
+    neat_champ: &NeatGenome,
+    template: &BlockHeader,
+    val_batches: usize,
+    seed: u64,
+) -> (f64, f64) {
+    let mut clamped = prog.clone();
+    clamped.clamp_tier0_bounds();
+
+    let mut r4_rng = Rng::new(
+        seed ^ 0x1A1A_7000_0001 ^ (clamped.stride_mode.index() as u64).wrapping_mul(29),
+    );
+    let base_r4 = ((seed as u32).wrapping_mul(2_246_822_519).wrapping_add(31_337)) & 0x7fff_ffff;
+    let mut r4_hits = 0usize;
+    let mut r4_verified = 0usize;
+    let mut seen_r4: HashSet<u32> = HashSet::new();
+
+    for batch_idx in 0..val_batches.max(4) {
+        let batch_base = (base_r4
+            .wrapping_add((batch_idx as u32).wrapping_mul(0x9E37_79B9))
+            ^ (((batch_idx as u32) & 1) << 7))
+            & 0x7fff_ffff;
+        let mut r4_step = 0u32;
+        let r4_anchor = batch_base;
+        let mut cands: Vec<(u32, f64)> = Vec::with_capacity(clamped.batch_size);
+        let mut guard = 0usize;
+        while cands.len() < clamped.batch_size && guard < clamped.batch_size * 8 {
+            guard += 1;
+            let nonce =
+                clamped.stride_mode.next_nonce(batch_base, r4_step, r4_anchor) & 0x7fff_ffff;
+            r4_step = r4_step.wrapping_add(1);
+            debug_assert!((nonce & 0x8000_0000) == 0);
+            if !seen_r4.insert(nonce) {
+                continue;
+            }
+            let mut hdr = *template;
+            hdr.nonce = nonce;
+            let feats = encode_header_nonce_features(&hdr);
+            let sc = clamped.score_candidate(&feats, gromo_model, neat_champ);
+            cands.push((nonce, sc));
+        }
+
+        cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if r4_rng.next_f64() < clamped.exploration_eps && cands.len() > 1 {
+            let pick = 1 + r4_rng.usize_range(cands.len() - 1);
+            cands.swap(0, pick);
+        }
+
+        for &(nonce, _) in cands.iter().take(clamped.rescore_top_k) {
+            debug_assert!((nonce & 0x8000_0000) == 0);
+            let mut hdr = *template;
+            hdr.nonce = nonce;
+            let digest = sha256_header_reduced_rounds(&hdr.serialize_80(), 4);
+            r4_verified += 1;
+            if (digest[0] & 0x80) == 0 {
+                r4_hits += 1;
+            }
+        }
+    }
+
+    let hit_rate = if r4_verified > 0 {
+        r4_hits as f64 / r4_verified as f64
+    } else {
+        0.5
+    };
+    let enrichment = hit_rate / 0.5;
+    (hit_rate, enrichment)
 }
 
 #[inline]
@@ -1127,7 +1431,7 @@ impl ShinkaEngine {
         r4_template: &BlockHeader,
         pool: &ProviderPool,
     ) -> ShinkaEvolutionReport {
-        let mut rng = Rng::new(self.cfg.seed ^ 0x5414_EA01_0009);
+        let rng = Rng::new(self.cfg.seed ^ 0x5414_EA01_0009);
         let probes = BehavioralProbes::new(*r4_template, self.cfg.seed);
         let num_islands = self.cfg.num_islands.clamp(1, 8);
         let mut archive = ShinkaArchive::new(num_islands, self.cfg.novelty_threshold);
@@ -1250,9 +1554,65 @@ impl ShinkaEngine {
             archive.try_admit(seed_prog, None);
         }
 
+        self.run_archive_iterations(archive, probes, gromo_model, neat_champ, pool, rng)
+    }
+
+    /// Continues multi-island ShinkaEvolve search directly from an optional persisted
+    /// [`ShinkaArchive`].
+    ///
+    /// When `initial_archive` is `None` or contains no archived programs, delegates cleanly
+    /// to [`ShinkaEngine::evolve`]. Otherwise recomputes behavioral novelty signatures for
+    /// all archived programs against the current `gromo_model` and `neat_champ`, records
+    /// `initial_best_score` from the loaded archive champion, and continues parent sampling,
+    /// mutation, Dual-Regime Tier-0 evaluation, novelty filtering, and periodic migration.
+    pub fn evolve_continuing(
+        &self,
+        initial_archive: Option<ShinkaArchive>,
+        gromo_model: &NeuralModel,
+        neat_champ: &NeatGenome,
+        r4_template: &BlockHeader,
+        pool: &ProviderPool,
+    ) -> ShinkaEvolutionReport {
+        let Some(mut archive) = initial_archive else {
+            return self.evolve(gromo_model, neat_champ, r4_template, pool);
+        };
+        if archive.total_archived() == 0 {
+            return self.evolve(gromo_model, neat_champ, r4_template, pool);
+        }
+
+        let probes = BehavioralProbes::new(*r4_template, self.cfg.seed);
+        archive.novelty_threshold = self.cfg.novelty_threshold.max(0.02);
+
+        // Recompute behavioral novelty signatures against the current evolved neural cores.
+        for island in &mut archive.islands {
+            for prog in island.iter_mut() {
+                prog.clamp_tier0_bounds();
+                prog.behavior_signature = probes.compute_signature(prog, gromo_model, neat_champ);
+            }
+        }
+
+        // Mix archive evaluation history into the RNG seed so continuation explores fresh mutations.
+        let rng = Rng::new(
+            self.cfg.seed
+                ^ 0x5414_C047_0010
+                ^ (archive.total_evaluated as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        self.run_archive_iterations(archive, probes, gromo_model, neat_champ, pool, rng)
+    }
+
+    fn run_archive_iterations(
+        &self,
+        mut archive: ShinkaArchive,
+        probes: BehavioralProbes,
+        gromo_model: &NeuralModel,
+        neat_champ: &NeatGenome,
+        pool: &ProviderPool,
+        mut rng: Rng,
+    ) -> ShinkaEvolutionReport {
+        let num_islands = archive.num_islands.max(1);
         let initial_champ = archive
             .champion()
-            .expect("at least one baseline seed admitted")
+            .expect("archive contains at least one program")
             .clone();
         let initial_best_score = initial_champ.combined_score;
         let initial_best_r4_enrichment = initial_champ.r4_enrichment;
@@ -1262,7 +1622,14 @@ impl ShinkaEngine {
         let mig_interval = self.cfg.migration_interval.max(2);
 
         for iter in 0..self.cfg.iterations {
-            let island_idx = iter % num_islands;
+            let mut island_idx = iter % num_islands;
+            if archive.islands[island_idx].is_empty() {
+                if let Some(non_empty) = archive.islands.iter().position(|isl| !isl.is_empty()) {
+                    island_idx = non_empty;
+                } else {
+                    continue;
+                }
+            }
             let Some((parent, inspirations)) =
                 archive.sample_parent_and_inspirations(island_idx, &mut rng)
             else {
@@ -1354,6 +1721,29 @@ pub fn mine_blocks_with_evolved_policy(
     num_blocks: usize,
     seed: u64,
 ) -> (Vec<DiscoveredBlock>, f64, f64, f64, f64) {
+    mine_blocks_with_evolved_policy_at_base_height(
+        policy,
+        gromo_model,
+        neat_champ,
+        difficulty_bits,
+        num_blocks,
+        1,
+        seed,
+    )
+}
+
+/// Variant of [`mine_blocks_with_evolved_policy`] mining fresh candidate block headers
+/// starting at `base_height` (`base_height, base_height + 1, ...`) for independent
+/// per-generation unseen regtest verification.
+pub fn mine_blocks_with_evolved_policy_at_base_height(
+    policy: &SearchPolicyProgram,
+    gromo_model: &NeuralModel,
+    neat_champ: &NeatGenome,
+    difficulty_bits: u32,
+    num_blocks: usize,
+    base_height: u32,
+    seed: u64,
+) -> (Vec<DiscoveredBlock>, f64, f64, f64, f64) {
     let diff = difficulty_bits.clamp(4, 20);
     let blocks_count = num_blocks.max(1);
     let mut discovered = Vec::with_capacity(blocks_count);
@@ -1367,7 +1757,7 @@ pub fn mine_blocks_with_evolved_policy(
     let top_k = policy.rescore_top_k.clamp(1, batch_size);
 
     for block_idx in 0..blocks_count {
-        let height = (block_idx as u32) + 1;
+        let height = base_height.saturating_add(block_idx as u32);
         let template = BlockHeader::build_candidate_template(height, diff, seed ^ 0xE701_0009);
         let target_be = compact_bits_to_target(template.bits)
             .expect("compact_bits_for_leading_zeros always yields valid target");
@@ -1614,5 +2004,90 @@ mod tests {
         assert!(json.contains("\"shinka_evolve_multi_island\""));
         assert!(json.contains("\"champion_combined_score\""));
         assert!(json.contains("\"stride_mode\""));
+    }
+
+    #[test]
+    fn shinka_archive_json_round_trip_and_evolve_continuing_advances() {
+        let template = BlockHeader::build_candidate_template(1, 12, 55);
+        let mut rng = Rng::new(55);
+        let mut model = NeuralModel::new_seed(
+            0,
+            BTC_POW_FEATURE_DIM,
+            8,
+            2,
+            Activation::Tanh,
+            HyperParams {
+                lr: 0.025,
+                ..HyperParams::default()
+            },
+            &mut rng,
+        );
+        let mut raw_train = Vec::new();
+        let mut hdr = template;
+        for i in 0..200u32 {
+            // Strictly training half-space (MSB == 0).
+            hdr.nonce = i.wrapping_mul(2_654_435_761) & 0x7fff_ffff;
+            let d = sha256_header_reduced_rounds(&hdr.serialize_80(), 4);
+            let label = if (d[0] & 0x80) == 0 { 1 } else { 0 };
+            raw_train.push(crate::dataset::Sample {
+                features: encode_header_nonce_features(&hdr),
+                label,
+            });
+        }
+        model.train_adam(&raw_train, 30, None);
+
+        let neat = NeatEngine::new(NeatConfig {
+            pop_size: 16,
+            generations: 4,
+            seed: 55,
+            ..NeatConfig::default()
+        })
+        .evolve(BTC_POW_FEATURE_DIM, &raw_train, &raw_train[..40]);
+
+        let pool = ProviderPool::from_env(false, Some(0), 5);
+        let shinka = ShinkaEngine::new(ShinkaConfig {
+            num_islands: 2,
+            iterations: 4,
+            migration_interval: 2,
+            novelty_threshold: 0.12,
+            eval_r4_batches: 5,
+            eval_full64_diff_bits: 7,
+            seed: 55,
+        });
+        let rep1 = shinka.evolve(&model, &neat.champion, &template, &pool);
+
+        let json = rep1.archive.to_json();
+        let reloaded = ShinkaArchive::from_json(&json).expect("reload ShinkaArchive JSON");
+        assert_eq!(reloaded.num_islands, rep1.archive.num_islands);
+        assert_eq!(reloaded.total_archived(), rep1.archive.total_archived());
+        assert_eq!(reloaded.total_evaluated, rep1.archive.total_evaluated);
+        assert_eq!(reloaded.migrations_count, rep1.archive.migrations_count);
+        let c1 = rep1.archive.champion().unwrap();
+        let c2 = reloaded.champion().unwrap();
+        assert_eq!(c1.name, c2.name);
+        assert_eq!(c1.stride_mode, c2.stride_mode);
+        assert!((c1.combined_score - c2.combined_score).abs() < 1e-5);
+
+        let rep2 = shinka.evolve_continuing(Some(reloaded), &model, &neat.champion, &template, &pool);
+        assert_eq!(rep2.history.len(), 4);
+        assert!(rep2.archive.total_evaluated > rep1.archive.total_evaluated);
+        assert!(rep2.final_best_score >= rep2.initial_best_score - 1e-6);
+
+        let (unseen_hr, unseen_enr) =
+            evaluate_policy_on_unseen_nonces(&rep2.champion, &model, &neat.champion, &template, 6, 55);
+        assert!((0.0..=1.0).contains(&unseen_hr));
+        assert!((0.0..=2.01).contains(&unseen_enr));
+
+        let (inner_hr, inner_enr) =
+            evaluate_policy_on_inner_val_nonces(&rep2.champion, &model, &neat.champion, &template, 6, 55);
+        assert!((0.0..=1.0).contains(&inner_hr));
+        assert!((0.0..=2.01).contains(&inner_enr));
+
+        // Overflowing 1e30 IDs / counters must be rejected cleanly without wraparound (Fix B3).
+        let huge_id_json = r#"{
+            "num_islands": 1, "total_evaluated": 1e30,
+            "islands": [{"island_id": 0, "programs": [{"id": 1e30, "name": "bad"}]}]
+        }"#;
+        assert!(ShinkaArchive::from_json(huge_id_json).is_err());
     }
 }

@@ -557,6 +557,7 @@ fn curl_request(
         "\n%{http_code}",
         "--config",
         "-",
+        "--",
         url,
     ])
     .stdin(Stdio::piped())
@@ -680,6 +681,27 @@ pub fn extract_json_number_for_key(json: &str, key: &str) -> Option<f64> {
                         return Some(num);
                     }
                 }
+            }
+        }
+        search_from = abs;
+    }
+    None
+}
+
+/// Extracts the first JSON boolean value associated with `"key": true|false`.
+pub fn extract_json_bool_for_key(json: &str, key: &str) -> Option<bool> {
+    let pattern = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(pos) = json[search_from..].find(&pattern) {
+        let abs = search_from + pos + pattern.len();
+        let rest = json[abs..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if val.starts_with("true") {
+                return Some(true);
+            }
+            if val.starts_with("false") {
+                return Some(false);
             }
         }
         search_from = abs;
