@@ -1,8 +1,8 @@
 [package]
 name = "swarm-sort"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "Pairwise Swarm Sort AI model builder with Researcher, Builder, and Critic cells in pure Rust"
+description = "Request-driven Hybrid Elemental Swarm Sort AI Model Builder (MLP, MoE, Conv1D, Causal Transformer LM, and Code-Synthesizing Factory) in pure Rust"
 
 [profile.release]
 opt-level = 3

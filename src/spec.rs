@@ -1,0 +1,309 @@
+//! Request-to-Blueprint Planner (`--request "..."`):
+//! Translates a user's plain-English AI model description + optional `--data` file
+//! into a verified `ModelBlueprint` using `neon` (Architect via NVIDIA NIM / Token Harbor)
+//! with deterministic Local TCB fallback.
+
+use std::path::Path;
+
+use crate::dataset::TaskKind;
+use crate::factory::FactoryLang;
+use crate::model::ModelFamily;
+use crate::providers::{extract_json_string_for_key, ProviderPool};
+use crate::roster::{RosterMode, SwarmRoster};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildBackend {
+    Auto,
+    Native,
+    Factory,
+}
+
+impl BuildBackend {
+    pub fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "native" | "rust-native" => Ok(Self::Native),
+            "factory" | "code" | "synth" => Ok(Self::Factory),
+            other => Err(format!(
+                "unknown --backend '{other}' (expected auto, native, or factory)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedArch {
+    Auto,
+    Mlp,
+    Moe,
+    Conv1d,
+    TransformerLm,
+}
+
+impl RequestedArch {
+    pub fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "mlp" | "dense" | "tabular" => Ok(Self::Mlp),
+            "moe" | "experts" | "mixture" => Ok(Self::Moe),
+            "conv" | "conv1d" | "cnn" => Ok(Self::Conv1d),
+            "transformer" | "lm" | "llm" | "gpt" | "text" => Ok(Self::TransformerLm),
+            other => Err(format!(
+                "unknown --arch '{other}' (expected auto, mlp, moe, conv1d, or transformer)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ResolvedPlan {
+    NativeVector {
+        family: ModelFamily,
+        task: TaskKind,
+    },
+    NativeTransformerLm {
+        corpus_path: Option<String>,
+        d_model: usize,
+        n_heads: usize,
+        ctx_len: usize,
+    },
+    CodeFactory {
+        lang: FactoryLang,
+        data_csv: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelBlueprint {
+    pub request: String,
+    pub plan: ResolvedPlan,
+    pub planned_by: String,
+    pub rationale: String,
+}
+
+/// Resolves a plain-English `--request` + optional `--data` + explicit hints into a
+/// concrete runnable `ModelBlueprint`.
+pub fn plan_blueprint(
+    request: &str,
+    data_path: Option<&str>,
+    backend_hint: BuildBackend,
+    arch_hint: RequestedArch,
+    factory_lang_hint: Option<FactoryLang>,
+    pool: &ProviderPool,
+) -> ModelBlueprint {
+    let low = request.to_ascii_lowercase();
+    let data_ext = data_path
+        .and_then(|p| Path::new(p).extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    // Deterministic baseline inference from request text & data extension.
+    let wants_factory = backend_hint == BuildBackend::Factory
+        || (backend_hint == BuildBackend::Auto
+            && (low.contains("factory")
+                || low.contains("pytorch")
+                || low.contains("python")
+                || low.contains("codebase")
+                || low.contains("generate code")
+                || low.contains("standalone repo")
+                || low.contains("custom script")));
+
+    let wants_lm = arch_hint == RequestedArch::TransformerLm
+        || (arch_hint == RequestedArch::Auto
+            && (data_ext.as_deref() == Some("txt")
+                || data_ext.as_deref() == Some("md")
+                || low.contains("language model")
+                || low.contains("transformer")
+                || low.contains("chatbot")
+                || low.contains("text gen")
+                || low.contains("next token")
+                || low.contains("gpt")
+                || low.contains("llm")));
+
+    let default_family = match arch_hint {
+        RequestedArch::Moe => ModelFamily::Moe,
+        RequestedArch::Conv1d => ModelFamily::Conv1d,
+        RequestedArch::Mlp => ModelFamily::Mlp,
+        _ => {
+            if low.contains("moe") || low.contains("expert") || low.contains("router") {
+                ModelFamily::Moe
+            } else if low.contains("conv")
+                || low.contains("cnn")
+                || low.contains("wave")
+                || low.contains("signal")
+                || low.contains("audio")
+                || low.contains("time series")
+                || low.contains("time-series")
+            {
+                ModelFamily::Conv1d
+            } else {
+                ModelFamily::Mlp
+            }
+        }
+    };
+
+    let default_task = if let Some(dp) = data_path {
+        TaskKind::Csv(dp.to_string())
+    } else if default_family == ModelFamily::Conv1d {
+        TaskKind::Waveforms
+    } else if low.contains("bit") || low.contains("logic") || low.contains("parity") || low.contains("xor") {
+        TaskKind::BitLogic
+    } else {
+        TaskKind::Spirals
+    };
+
+    let default_factory_lang = factory_lang_hint.unwrap_or_else(|| {
+        if low.contains("rust") && !low.contains("python") && !low.contains("pytorch") {
+            FactoryLang::Rust
+        } else {
+            FactoryLang::Python
+        }
+    });
+
+    // Optional live `neon` Architect review when cloud keys are available and mode/arch is Auto.
+    let mut llm_plan: Option<(String, String, String, String)> = None;
+    if pool.llm_enabled
+        && pool.has_any_cloud_key()
+        && (backend_hint == BuildBackend::Auto || arch_hint == RequestedArch::Auto)
+    {
+        let roster = SwarmRoster::build(RosterMode::Core4, 4, 4, 4);
+        let neon = &roster.agents[0];
+        let sys = "You are 'neon', Swarm Sort Lead Architect. Map the user's AI model request to a blueprint. \
+                   Reply ONLY with compact JSON: \
+                   {\"mode\":\"native_vector|native_lm|code_factory\",\"family\":\"mlp|moe|conv1d|transformer\",\"lang\":\"python|rust\",\"reason\":\"short\"}";
+        let usr = format!(
+            "request=\"{}\" data_file=\"{}\" backend_hint=\"{:?}\" arch_hint=\"{:?}\"",
+            request,
+            data_path.unwrap_or("none"),
+            backend_hint,
+            arch_hint
+        );
+        if let Some(resp) = pool.request_with_failover(&neon.routes, sys, &usr, 160, 0.1) {
+            if let Some(mode) = extract_json_string_for_key(&resp.content, "mode") {
+                let fam = extract_json_string_for_key(&resp.content, "family").unwrap_or_default();
+                let lang = extract_json_string_for_key(&resp.content, "lang").unwrap_or_default();
+                let reason = extract_json_string_for_key(&resp.content, "reason")
+                    .unwrap_or_else(|| "architect blueprint".to_string());
+                llm_plan = Some((mode, fam, lang, format!("{} ({})", resp.route_used.label(), reason)));
+            }
+        }
+    }
+
+    // Honor explicit user CLI overrides first, then neon LLM plan, then deterministic rule.
+    if backend_hint == BuildBackend::Factory || (backend_hint == BuildBackend::Auto && wants_factory) {
+        let lang = factory_lang_hint.unwrap_or_else(|| {
+            if let Some((_, _, ref l, _)) = llm_plan {
+                if l.eq_ignore_ascii_case("rust") {
+                    FactoryLang::Rust
+                } else if l.eq_ignore_ascii_case("python") {
+                    FactoryLang::Python
+                } else {
+                    default_factory_lang
+                }
+            } else {
+                default_factory_lang
+            }
+        });
+        let planned_by = llm_plan
+            .as_ref()
+            .map_or_else(|| "local-tcb".to_string(), |(_, _, _, r)| r.clone());
+        return ModelBlueprint {
+            request: request.to_string(),
+            plan: ResolvedPlan::CodeFactory {
+                lang,
+                data_csv: data_path
+                    .filter(|p| p.ends_with(".csv"))
+                    .map(ToString::to_string),
+            },
+            planned_by,
+            rationale: format!(
+                "Code-Synthesizing Swarm Sort Factory ({}) tailored to request",
+                lang.name()
+            ),
+        };
+    }
+
+    if backend_hint == BuildBackend::Auto && arch_hint == RequestedArch::Auto {
+        if let Some((ref mode, ref fam, ref lang, ref who)) = llm_plan {
+            if mode.eq_ignore_ascii_case("code_factory") {
+                let fl = factory_lang_hint.unwrap_or_else(|| {
+                    if lang.eq_ignore_ascii_case("rust") {
+                        FactoryLang::Rust
+                    } else {
+                        FactoryLang::Python
+                    }
+                });
+                return ModelBlueprint {
+                    request: request.to_string(),
+                    plan: ResolvedPlan::CodeFactory {
+                        lang: fl,
+                        data_csv: data_path
+                            .filter(|p| p.ends_with(".csv"))
+                            .map(ToString::to_string),
+                    },
+                    planned_by: who.clone(),
+                    rationale: format!("neon selected Code-Synthesizing Factory ({})", fl.name()),
+                };
+            }
+            if mode.eq_ignore_ascii_case("native_lm") || fam.eq_ignore_ascii_case("transformer") {
+                return ModelBlueprint {
+                    request: request.to_string(),
+                    plan: ResolvedPlan::NativeTransformerLm {
+                        corpus_path: data_path
+                            .filter(|p| !p.ends_with(".csv"))
+                            .map(ToString::to_string),
+                        d_model: 16,
+                        n_heads: 2,
+                        ctx_len: 24,
+                    },
+                    planned_by: who.clone(),
+                    rationale: "neon selected Native Causal Transformer LM".to_string(),
+                };
+            }
+            if let Ok(parsed_fam) = ModelFamily::from_str(fam) {
+                let task = if let Some(dp) = data_path {
+                    TaskKind::Csv(dp.to_string())
+                } else if parsed_fam == ModelFamily::Conv1d {
+                    TaskKind::Waveforms
+                } else {
+                    default_task
+                };
+                return ModelBlueprint {
+                    request: request.to_string(),
+                    plan: ResolvedPlan::NativeVector {
+                        family: parsed_fam,
+                        task,
+                    },
+                    planned_by: who.clone(),
+                    rationale: format!("neon selected Native {} architecture", parsed_fam.name()),
+                };
+            }
+        }
+    }
+
+    if wants_lm {
+        return ModelBlueprint {
+            request: request.to_string(),
+            plan: ResolvedPlan::NativeTransformerLm {
+                corpus_path: data_path
+                    .filter(|p| !p.ends_with(".csv"))
+                    .map(ToString::to_string),
+                d_model: 16,
+                n_heads: 2,
+                ctx_len: 24,
+            },
+            planned_by: "local-tcb".to_string(),
+            rationale: "Selected Native Causal Self-Attention Transformer LM".to_string(),
+        };
+    }
+
+    ModelBlueprint {
+        request: request.to_string(),
+        plan: ResolvedPlan::NativeVector {
+            family: default_family,
+            task: default_task,
+        },
+        planned_by: "local-tcb".to_string(),
+        rationale: format!("Selected Native {} architecture", default_family.name()),
+    }
+}

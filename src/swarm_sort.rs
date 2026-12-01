@@ -4,7 +4,7 @@
 use std::thread;
 
 use crate::dataset::Dataset;
-use crate::model::{Activation, EvalMetrics, HyperParams, LayerDiagnostics, NeuralModel};
+use crate::model::{Activation, EvalMetrics, HyperParams, LayerDiagnostics, ModelFamily, NeuralModel};
 use crate::pair::{run_pair_step, Candidate, PairReport};
 use crate::providers::{ProviderId, ProviderPool, RouteStats};
 use crate::researcher::ResearchLedger;
@@ -18,6 +18,7 @@ pub struct SwarmConfig {
     pub seed: u64,
     pub warmup_steps: usize,
     pub roster_mode: RosterMode,
+    pub family: ModelFamily,
 }
 
 impl Default for SwarmConfig {
@@ -28,6 +29,7 @@ impl Default for SwarmConfig {
             seed: 42,
             warmup_steps: 25,
             roster_mode: RosterMode::Auto,
+            family: ModelFamily::Mlp,
         }
     }
 }
@@ -86,7 +88,7 @@ impl SwarmSortEngine {
             dataset.input_dim,
         );
 
-        // 1. Initialize diverse minimal seed models (1 small hidden layer each).
+        // 1. Initialize diverse minimal seed models for the selected architecture family.
         let seed_activations = Activation::hidden_variants();
         let mut swarm: Vec<Candidate> = Vec::with_capacity(n);
         for id in 0..n {
@@ -95,11 +97,15 @@ impl SwarmSortEngine {
             let act = seed_activations[id % seed_activations.len()];
             let lr = 0.015 + (id as f64) * 0.005;
             let l2 = 1e-4 * (1.0 + (id % 3) as f64);
-            let mut model = NeuralModel::new_seed(
+            let mut model = NeuralModel::new_seed_for_family(
                 id,
+                self.config.family,
                 dataset.input_dim,
                 width,
                 dataset.num_classes,
+                dataset.class_names.clone(),
+                dataset.norm_mean.clone(),
+                dataset.norm_std.clone(),
                 act,
                 HyperParams {
                     lr,
@@ -134,6 +140,7 @@ impl SwarmSortEngine {
                 HyperParams::default(),
                 &mut b_rng,
             );
+            base.attach_dataset_metadata(dataset);
             base.train_adam(
                 &dataset.train,
                 self.config.warmup_steps + self.config.passes * 35,
@@ -320,6 +327,7 @@ mod tests {
             seed: 42,
             warmup_steps: 20,
             roster_mode: RosterMode::Auto,
+            family: ModelFamily::Mlp,
         });
         let res = engine.run(&ds, &pool);
 
@@ -344,6 +352,7 @@ mod tests {
             seed: 99,
             warmup_steps: 15,
             roster_mode: RosterMode::Auto,
+            family: ModelFamily::Mlp,
         };
         let r1 = SwarmSortEngine::new(cfg.clone()).run(&ds, &pool);
         let r2 = SwarmSortEngine::new(cfg).run(&ds, &pool);
@@ -354,5 +363,42 @@ mod tests {
         );
         assert!((r1.champion_test.loss - r2.champion_test.loss).abs() < 1e-12);
         assert_eq!(r1.champion_test.correct, r2.champion_test.correct);
+    }
+
+    #[test]
+    fn moe_and_conv1d_families_learn_inside_swarm_sort() {
+        let pool = ProviderPool::from_env(false, None, 10);
+
+        let ds_moe = Dataset::generate(TaskKind::BitLogic, 21);
+        let res_moe = SwarmSortEngine::new(SwarmConfig {
+            swarm_size: 4,
+            passes: 4,
+            seed: 21,
+            warmup_steps: 20,
+            roster_mode: RosterMode::Core4,
+            family: ModelFamily::Moe,
+        })
+        .run(&ds_moe, &pool);
+        assert!(
+            res_moe.champion_test.accuracy >= 0.80,
+            "MoE test acc too low: {:.2}%",
+            res_moe.champion_test.accuracy * 100.0
+        );
+
+        let ds_conv = Dataset::generate(TaskKind::Waveforms, 21);
+        let res_conv = SwarmSortEngine::new(SwarmConfig {
+            swarm_size: 4,
+            passes: 4,
+            seed: 21,
+            warmup_steps: 20,
+            roster_mode: RosterMode::Core4,
+            family: ModelFamily::Conv1d,
+        })
+        .run(&ds_conv, &pool);
+        assert!(
+            res_conv.champion_test.accuracy >= 0.80,
+            "Conv1d test acc too low: {:.2}%",
+            res_conv.champion_test.accuracy * 100.0
+        );
     }
 }
