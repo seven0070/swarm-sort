@@ -1,38 +1,62 @@
-# `swarm-sort` (Rust Prototype v0.2)
+# `swarm-sort` (v0.3 — Request-Driven AI Model Builder & Code-Synthesizing Swarm Sort)
 
-A zero-dependency pure-Rust prototype of **Hybrid Elemental Swarm Sort**: an odd-even parallel pairwise sorting engine where **each pair dispatches a specialist agent (`neon`, `carbon`, `argon`, `hydrogen`, + auto-scaled elemental cells)** backed by **NVIDIA NIM**, **Token Harbor**, and a deterministic **Local Rust TCB** to research every bit, execute one model-building work order, pass an immutable Tier-0 Critic gate, and bubble the strongest AI model to **Rank `#0`**.
+A zero-dependency pure-Rust **Swarm Sort** engine that takes a plain-English AI model request (`--request "..."`) + optional data (`--data <csv|txt>`), plans a blueprint, and builds a complete, trained, runnable AI model from inside an **Odd-Even Parallel Pairwise Swarm Sort** powered by an auto-scaling **Elemental Swarm** (`neon`, `carbon`, `argon`, `hydrogen`, `helium`, `lithium`, `boron`, `silicon`, ...) across **NVIDIA NIM**, **Token Harbor**, and deterministic **Local Rust TCB**.
 
-## Two-Provider + Local Elemental Swarm Routing
+## What `v0.3` Builds End-to-End
 
-API keys are loaded exclusively from environment variables or a gitignored `.env` file (see `.env.example`) and passed to `curl` via stdin (`--config -`), never on the command line or in logs. Per-route circuit breakers automatically fail over on `402`/`404`/timeouts without disabling healthy models on the same provider.
+1. **Native Multi-Architecture Models (`build` + `predict` / `generate`)**
+   - **MLP (`--arch mlp`)** — Dynamic residual multi-layer perceptron (`relu`/`tanh`/`gelu`/`silu`, `+R` skips)
+   - **Mixture-of-Experts (`--arch moe`)** — Learned softmax router + parallel expert FFNs (grows experts inside Swarm Sort)
+   - **1D ConvNet (`--arch conv1d`)** — Learned 1D sliding convolution filters + global mean/max pooling (grows filters inside Swarm Sort; includes 1D `waveforms` signal benchmark)
+   - **Causal Transformer LM (`--arch transformer`)** — Pure-Rust Pre-RMSNorm, Causal Multi-Head Self-Attention, GELU FFN, dynamic block & FFN growth, IEEE-754 bit-sensitivity scan & refinement, JSON checkpoint export, and autoregressive text generation (`generate`)
+   - **Custom Data Loaders (`--data`)** — Tabular `.csv` loader (auto-header, string/int labels, train-only zero-leakage z-score normalization saved into the checkpoint) and `.txt` corpus loader for LM training
+   - **Live Inference CLI** — `predict` (single vector or batch CSV with human class names & probabilities) and `generate` (prompt-conditioned autoregressive text sampling)
 
-| Agent | Role | Primary Route (Verified Live) | Cross-Provider Failover |
-| --- | --- | --- | --- |
-| `neon` | Architect (`grow_depth`, `grow_width`) | `nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` | `nemotron-3.5-super-vl-120b-a12b` → `token-harbor/deepseek-v4.1-flash:free` → `local-tcb` |
-| `carbon` | Fast Builder (`hard_train`, `tune_hp`) | `token-harbor/deepseek-v4.1-flash:free` | `nvidia-nim/nemotron-3.5-lightning-30b-a3b` → `deepseek-v4-flash:free` → `local-tcb` |
-| `argon` | Bit Researcher (`bit_refine`, `grow_depth`) | `nvidia-nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | `nemotron-3.5-super-vl-120b-a12b` → `deepseek-v4.1-flash:free` → `local-tcb` |
-| `hydrogen` | Read-Only Auditor (`swap_act`, `pair_graft`) | `token-harbor/mimo-v2.6-flash:free` | `nvidia-nim/nemotron-3.5-bolt-e4b` → `mimo-v2.5:free` → `local-tcb` |
-| `helium` | Read-Only Scout (`hard_train`, `swap_act`) | `nvidia-nim/nvidia/nemotron-3.5-bolt-e4b` | `token-harbor/mimo-v2.5:free` → `local-tcb` |
-| `lithium` | HP / Width Tuner (`tune_hp`, `grow_width`) | `token-harbor/deepseek-v4-flash:free` | `nvidia-nim/nemotron-3.5-lightning-30b-a3b` → `local-tcb` |
-| `boron` | Pairwise Graft (`pair_graft`, `grow_width`) | `nvidia-nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | `token-harbor/deepseek-v4.1-flash:free` → `local-tcb` |
-| `silicon` | Low-Bit Specialist (`bit_refine`, `grow_depth`) | `nvidia-nim/nvidia/nemotron-3.5-lightning-30b-a3b` | `token-harbor/mimo-v2.6-flash:free` → `local-tcb` |
+2. **Full Code-Synthesizing Swarm Sort (`factory`)**
+   - Spawns $N$ isolated runnable AI model projects (**Python** or **Rust**), evolves their source files pairwise via **NVIDIA NIM + Token Harbor** (with local code-evolution fallback), gates every candidate under an **Immutable Tier-0 Code Critic** (static safety filter → compile/syntax check → unit tests → real Train/Val execution → strict no-regression score), bubbles Rank `#0` upward, and exports a standalone runnable package (`model.py`/`src/model.rs`, trained checkpoint, `infer.py`, `metrics.json`, `lineage.json`, `README.md`).
 
-- Optional Token Harbor overrides (`TOKEN_HARBOR_ARCHITECT_MODEL=qwen3.8-27b`, `TOKEN_HARBOR_RESEARCHER_MODEL=inkling-2-small`) prepend directly onto `neon` and `argon` when enabled on your Token Harbor plan/balance.
-- **`--roster auto` (default)** automatically selects `core4`, `elemental8`, or `dynamic` (`nitrogen`, `oxygen`, `fluorine`, ...) based on workload and `--swarm-size`.
-- **Immutable Tier-0 Critic**: Every LLM directive is strictly schema-validated and clamped; the Rust Critic evaluates solely on Validation with a no-regression gate so no LLM can ever introduce a regression.
+3. **Request-Driven Unified Blueprint Planner (`--request "..."`)**
+   - Translates plain-English requests into the right engine (`mlp`, `moe`, `conv1d`, `transformer`, or `factory`) using `neon` (Architect) with deterministic local fallback.
 
 ## Quick Start
 
 ```bash
-# 1. Run all unit, gradient-check, parser, roster, and determinism tests
+# Run all unit, finite-difference gradient, JSON round-trip, safety, and factory tests
 cargo test
 
-# 2. Verify live connectivity & available models on both providers
-cargo run --release -- --probe
+# Verify live NVIDIA NIM + Token Harbor connectivity
+cargo run --release -- probe
 
-# 3. Run Hybrid Swarm Sort live across NVIDIA NIM + Token Harbor
-cargo run --release -- --task spirals --roster auto --llm-calls 18 --verbose
+# 1. Build a native MoE model from a natural-language request + run live prediction
+cargo run --release -- build --request "build an MoE neural model for 5-bit parity logic" --export out/moe.json
+cargo run --release -- predict --model out/moe.json --input "1,-1,1,-1,1"
 
-# 4. Run strictly offline on deterministic Local TCB
-cargo run --release -- --task bitlogic --swarm-size 10 --roster auto --offline
+# 2. Build a native 1D ConvNet for waveforms
+cargo run --release -- build --request "build a 1D conv signal classifier" --export out/conv.json
+
+# 3. Build a native Causal Transformer Language Model + generate text
+cargo run --release -- build --request "build a tiny transformer language model" --export out/lm.json
+cargo run --release -- generate --model out/lm.json --prompt "swarm " --tokens 100 --temp 0.7
+
+# 4. Build a tabular model from your own CSV file
+cargo run --release -- build --request "build a tabular classifier" --data my_data.csv --export out/csv_model.json
+
+# 5. Run the Code-Synthesizing Swarm Sort Factory (standalone Python or Rust project)
+cargo run --release -- factory --request "build a deep residual classifier in python" --lang python --out-dir out/my_py_model
+cargo run --release -- factory --request "build a fast residual classifier in rust" --lang rust --out-dir out/my_rs_model
 ```
+
+## Two-Provider + Local Elemental Swarm Routing
+
+API keys are loaded exclusively from environment variables or gitignored `.env` (see `.env.example`) and passed to `curl` via stdin (`--config -`). Per-route circuit breakers fail over automatically across providers without disabling healthy routes, and `--offline` runs 100% locally on deterministic Rust TCB.
+
+| Agent | Role | Primary Route | Failover Chain |
+| --- | --- | --- | --- |
+| `neon` | Architect | `nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` | `nemotron-3.5-super-vl-120b-a12b` → `deepseek-v4.1-flash:free` → `local-tcb` |
+| `carbon` | Fast Builder | `token-harbor/deepseek-v4.1-flash:free` | `nemotron-3.5-lightning-30b-a3b` → `deepseek-v4-flash:free` → `local-tcb` |
+| `argon` | Bit Researcher | `nvidia-nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | `nemotron-3.5-super-vl-120b-a12b` → `deepseek-v4.1-flash:free` → `local-tcb` |
+| `hydrogen` | Read-Only Auditor | `token-harbor/mimo-v2.6-flash:free` | `nemotron-3.5-bolt-e4b` → `mimo-v2.5:free` → `local-tcb` |
+| `helium` | Read-Only Scout | `nvidia-nim/nvidia/nemotron-3.5-bolt-e4b` | `mimo-v2.5:free` → `local-tcb` |
+| `lithium` | Optimizer Tuner | `token-harbor/deepseek-v4-flash:free` | `nemotron-3.5-lightning-30b-a3b` → `local-tcb` |
+| `boron` | Pairwise Graft | `nvidia-nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | `deepseek-v4.1-flash:free` → `local-tcb` |
+| `silicon` | Low-Bit Specialist | `nvidia-nim/nvidia/nemotron-3.5-lightning-30b-a3b` | `mimo-v2.6-flash:free` → `local-tcb` |
