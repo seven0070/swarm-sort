@@ -1,3 +1,4 @@
+pub mod btc_pow;
 pub mod data_hub;
 pub mod dataset;
 pub mod factory;
