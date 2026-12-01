@@ -1,0 +1,5 @@
+/target
+/out
+.env
+.env.local
+*.key
