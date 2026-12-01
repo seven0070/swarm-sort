@@ -1,16 +1,18 @@
-//! Live World Research Stage (`v0.4`):
+//! Live World Research Stage (`v0.5`):
 //! Fetches real, up-to-date public research in parallel across:
 //!   - arXiv API (`export.arxiv.org`) — recent papers, dates, authors, abstracts
 //!   - Hugging Face Hub API (`huggingface.co/api/models` & `/api/datasets`) — SOTA models & datasets
 //!   - GitHub Search API (`api.github.com/search/repositories`) — top open-source implementations
+//!   - Kaggle Datasets CLI (`kaggle datasets list`) — public ML datasets ready for GPU mounting
 //!
 //! Then distills findings via `argon` (Researcher) / `hydrogen` (Auditor) on NVIDIA NIM or
 //! Token Harbor (with deterministic Local TCB fallback) into a structured `ResearchDossier`
-//! that directly informs the Blueprint Planner (`neon`), Swarm Sort pairs, and Code Factory.
+//! that directly informs the Blueprint Planner (`neon`), Swarm Sort pairs, Code Factory, and Kaggle GPU Bridge.
 
 use std::process::Command;
 use std::thread;
 
+use crate::data_hub::{search_kaggle_datasets, KaggleDatasetInfo};
 use crate::model::split_top_level_objects;
 use crate::providers::{
     extract_json_number_for_key, extract_json_string_for_key, json_escape, ProviderPool,
@@ -55,6 +57,7 @@ pub struct ResearchDossier {
     pub papers: Vec<ArxivPaper>,
     pub hf_models: Vec<HfModelInfo>,
     pub hf_datasets: Vec<HfDatasetInfo>,
+    pub kaggle_datasets: Vec<KaggleDatasetInfo>,
     pub github_repos: Vec<GithubRepoInfo>,
     pub distilled_by: String,
     pub key_insights: Vec<String>,
@@ -63,7 +66,7 @@ pub struct ResearchDossier {
 }
 
 impl ResearchDossier {
-    /// Compact summary injected into `neon` Blueprint Planner and Swarm Sort pair prompts.
+    /// Compact summary injected into `neon` Blueprint Planner, Swarm Sort pair prompts, and Kaggle GPU rounds.
     pub fn prompt_brief(&self) -> String {
         let mut parts = Vec::new();
         if !self.papers.is_empty() {
@@ -84,6 +87,15 @@ impl ResearchDossier {
                 .collect();
             parts.push(format!("HF_models=[{}]", ms.join(", ")));
         }
+        if !self.kaggle_datasets.is_empty() {
+            let ks: Vec<String> = self
+                .kaggle_datasets
+                .iter()
+                .take(3)
+                .map(|k| format!("{}({}dl)", k.ref_id, k.downloads))
+                .collect();
+            parts.push(format!("Kaggle_data=[{}]", ks.join(", ")));
+        }
         if !self.github_repos.is_empty() {
             let rs: Vec<String> = self
                 .github_repos
@@ -96,7 +108,7 @@ impl ResearchDossier {
         if !self.key_insights.is_empty() {
             parts.push(format!("insights=[{}]", self.key_insights.join("; ")));
         }
-        truncate_chars(&parts.join(" | "), 650)
+        truncate_chars(&parts.join(" | "), 720)
     }
 
     pub fn to_json(&self) -> String {
@@ -158,6 +170,21 @@ impl ResearchDossier {
         }
         out.push_str("  ],\n");
 
+        out.push_str("  \"kaggle_datasets\": [\n");
+        for (i, k) in self.kaggle_datasets.iter().enumerate() {
+            let c = if i + 1 < self.kaggle_datasets.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    {{\"ref\":\"{}\",\"title\":\"{}\",\"size_bytes\":{},\"downloads\":{},\"votes\":{},\"usability\":{:.3}}}{c}\n",
+                json_escape(&k.ref_id),
+                json_escape(&k.title),
+                k.size_bytes,
+                k.downloads,
+                k.votes,
+                k.usability
+            ));
+        }
+        out.push_str("  ],\n");
+
         out.push_str("  \"github_repos\": [\n");
         for (i, r) in self.github_repos.iter().enumerate() {
             let c = if i + 1 < self.github_repos.len() { "," } else { "" };
@@ -174,14 +201,14 @@ impl ResearchDossier {
     }
 }
 
-/// Runs the parallel Live World Research Stage across arXiv, Hugging Face Hub, and GitHub,
-/// then distills findings through `argon` (Researcher) with instant Local TCB fallback.
+/// Runs the parallel Live World Research Stage across arXiv, Hugging Face Hub, GitHub,
+/// and Kaggle Datasets, then distills findings through `argon` (Researcher) with instant Local TCB fallback.
 pub fn run_live_research(request: &str, pool: &ProviderPool, timeout_secs: u64) -> ResearchDossier {
     let query = extract_research_query(request);
-    // Hugging Face search uses strict AND matching, so top 2 domain keywords give far richer hits.
+    // Hugging Face & Kaggle search use stricter matching, so top 2 domain keywords give far richer hits.
     let hf_query: String = query
         .split_whitespace()
-        .filter(|w| !matches!(*w, "moe" | "mlp" | "conv1d" | "neural" | "architecture"))
+        .filter(|w| !matches!(*w, "moe" | "mlp" | "conv1d" | "neural" | "architecture" | "kaggle" | "gpu"))
         .take(2)
         .collect::<Vec<_>>()
         .join(" ");
@@ -192,19 +219,22 @@ pub fn run_live_research(request: &str, pool: &ProviderPool, timeout_secs: u64) 
     };
     let t = timeout_secs.clamp(4, 20);
 
-    let (papers, hf_models, hf_datasets, github_repos) = thread::scope(|scope| {
+    let (papers, hf_models, hf_datasets, kaggle_datasets, github_repos) = thread::scope(|scope| {
         let q1 = query.clone();
         let q2 = hf_query.clone();
         let q3 = hf_query.clone();
         let q4 = hf_query.clone();
+        let q5 = hf_query.clone();
         let h_arxiv = scope.spawn(move || fetch_arxiv_papers(&q1, 5, t).unwrap_or_default());
         let h_hfm = scope.spawn(move || fetch_hf_models(&q2, 5, t).unwrap_or_default());
         let h_hfd = scope.spawn(move || fetch_hf_datasets(&q3, 8, t).unwrap_or_default());
-        let h_gh = scope.spawn(move || fetch_github_repos(&q4, 5, t).unwrap_or_default());
+        let h_kgd = scope.spawn(move || search_kaggle_datasets(&q4, None, 5).unwrap_or_default());
+        let h_gh = scope.spawn(move || fetch_github_repos(&q5, 5, t).unwrap_or_default());
         (
             h_arxiv.join().unwrap_or_default(),
             h_hfm.join().unwrap_or_default(),
             h_hfd.join().unwrap_or_default(),
+            h_kgd.join().unwrap_or_default(),
             h_gh.join().unwrap_or_default(),
         )
     });
@@ -215,6 +245,7 @@ pub fn run_live_research(request: &str, pool: &ProviderPool, timeout_secs: u64) 
         papers,
         hf_models,
         hf_datasets,
+        kaggle_datasets,
         github_repos,
         distilled_by: "local-tcb".to_string(),
         key_insights: Vec::new(),
@@ -226,7 +257,7 @@ pub fn run_live_research(request: &str, pool: &ProviderPool, timeout_secs: u64) 
     dossier
 }
 
-/// Distills fetched arXiv/HF/GitHub findings via `argon` (Bit/Deep Researcher) on NVIDIA NIM
+/// Distills fetched arXiv/HF/GitHub/Kaggle findings via `argon` (Bit/Deep Researcher) on NVIDIA NIM
 /// or Token Harbor, falling back to deterministic extraction when offline.
 fn distill_research_dossier(dossier: &mut ResearchDossier, pool: &ProviderPool) {
     // Deterministic baseline insights always computed first.
@@ -244,6 +275,12 @@ fn distill_research_dossier(dossier: &mut ResearchDossier, pool: &ProviderPool) 
             top_model.id, top_model.downloads, top_model.pipeline_tag
         ));
     }
+    if let Some(top_k) = dossier.kaggle_datasets.first() {
+        local_insights.push(format!(
+            "Top Kaggle dataset: {} ({} downloads, usability={:.2})",
+            top_k.ref_id, top_k.downloads, top_k.usability
+        ));
+    }
     if let Some(top_repo) = dossier.github_repos.first() {
         local_insights.push(format!(
             "Top GitHub repo: {} ({} stars)",
@@ -252,12 +289,15 @@ fn distill_research_dossier(dossier: &mut ResearchDossier, pool: &ProviderPool) 
     }
     if let Some(top_ds) = dossier.hf_datasets.first() {
         dossier.recommended_dataset_id = Some(top_ds.id.clone());
+    } else if let Some(top_k) = dossier.kaggle_datasets.first() {
+        dossier.recommended_dataset_id = Some(top_k.ref_id.clone());
     }
 
     if pool.llm_enabled
         && pool.has_any_cloud_key()
         && (!dossier.papers.is_empty()
             || !dossier.hf_models.is_empty()
+            || !dossier.kaggle_datasets.is_empty()
             || !dossier.github_repos.is_empty())
     {
         let roster = SwarmRoster::build(RosterMode::Core4, 4, 4, 4);

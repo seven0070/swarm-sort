@@ -4,10 +4,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use swarm_sort::data_hub::{
-    auto_discover_and_fetch_dataset, fetch_hf_dataset_to_local, DatasetDownloadKind, FetchedDataset,
+    auto_discover_and_fetch_dataset, auto_discover_kaggle_dataset_ref, fetch_hf_dataset_to_local,
+    fetch_kaggle_dataset_to_local, DatasetDownloadKind, FetchedDataset,
 };
 use swarm_sort::dataset::{Dataset, TaskKind, TextCorpus};
 use swarm_sort::factory::{FactoryLang, SwarmFactoryEngine};
+use swarm_sort::kaggle_bridge::{
+    check_kaggle_status, fetch_kaggle_logs, probe_kaggle, pull_and_verify_kaggle_outputs,
+    run_kaggle_build, KaggleAccelerator, KaggleBuildConfig, KaggleModelArch,
+};
 use swarm_sort::model::{ModelFamily, NeuralModel};
 use swarm_sort::providers::{load_dotenv_if_present, ProviderPool};
 use swarm_sort::research_web::{run_live_research, ResearchDossier};
@@ -26,14 +31,19 @@ enum CommandMode {
     Research,
     FetchData,
     Probe,
+    KaggleProbe,
+    KaggleBuild,
+    KaggleStatus,
+    KagglePull,
 }
 
 struct CliArgs {
     mode: CommandMode,
-    // Build / Factory / Research options
+    // Build / Factory / Research / Kaggle options
     request: Option<String>,
     data_path: Option<String>,
     hf_dataset: Option<String>,
+    kaggle_dataset: Option<String>,
     data_kind: Option<DatasetDownloadKind>,
     auto_data: bool,
     live_research: bool,
@@ -51,8 +61,20 @@ struct CliArgs {
     timeout_secs: u64,
     export_path: Option<String>,
     out_dir: String,
+    out_dir_explicit: bool,
     dump_roster_path: Option<String>,
     verbose: bool,
+    // Kaggle GPU Bridge options
+    accelerator: KaggleAccelerator,
+    kaggle_private: bool,
+    kaggle_internet: bool,
+    kaggle_rounds: usize,
+    kaggle_epochs: Option<usize>,
+    kaggle_slug: Option<String>,
+    kaggle_kernel_ref: Option<String>,
+    kaggle_timeout_secs: u64,
+    kaggle_poll_secs: u64,
+    dry_run: bool,
     // Predict / Generate options
     model_path: Option<String>,
     input_vec: Option<String>,
@@ -98,6 +120,22 @@ fn parse_args() -> Result<CliArgs, String> {
                 mode = CommandMode::Probe;
                 i = 1;
             }
+            "kaggle-probe" => {
+                mode = CommandMode::KaggleProbe;
+                i = 1;
+            }
+            "kaggle-build" | "kaggle-run" => {
+                mode = CommandMode::KaggleBuild;
+                i = 1;
+            }
+            "kaggle-status" => {
+                mode = CommandMode::KaggleStatus;
+                i = 1;
+            }
+            "kaggle-pull" => {
+                mode = CommandMode::KagglePull;
+                i = 1;
+            }
             "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
@@ -109,6 +147,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut request: Option<String> = None;
     let mut data_path: Option<String> = None;
     let mut hf_dataset: Option<String> = None;
+    let mut kaggle_dataset: Option<String> = None;
     let mut data_kind: Option<DatasetDownloadKind> = None;
     let mut auto_data = false;
     let mut live_research = false;
@@ -118,6 +157,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut arch = RequestedArch::Auto;
     let mut factory_lang: Option<FactoryLang> = None;
     let mut swarm_size = 6usize;
+    let mut swarm_size_explicit = false;
     let mut passes: Option<usize> = None;
     let mut seed = 42u64;
     let mut roster_mode = RosterMode::Auto;
@@ -127,8 +167,19 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut export_path: Option<String> = None;
     let mut no_export = false;
     let mut out_dir = "out/factory_model".to_string();
+    let mut out_dir_explicit = false;
     let mut dump_roster_path: Option<String> = None;
     let mut verbose = false;
+    let mut accelerator = KaggleAccelerator::NvidiaTeslaT4;
+    let mut kaggle_private = true;
+    let mut kaggle_internet = true;
+    let mut kaggle_rounds = 1usize;
+    let mut kaggle_epochs: Option<usize> = None;
+    let mut kaggle_slug: Option<String> = None;
+    let mut kaggle_kernel_ref: Option<String> = None;
+    let mut kaggle_timeout_secs = 900u64;
+    let mut kaggle_poll_secs = 10u64;
+    let mut dry_run = false;
     let mut model_path: Option<String> = None;
     let mut input_vec: Option<String> = None;
     let mut input_csv: Option<String> = None;
@@ -136,6 +187,16 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut tokens = 96usize;
     let mut temperature = 0.7f64;
     let mut top_k = 8usize;
+
+    // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
+    if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
+        if let Some(arg) = raw_args.get(i) {
+            if !arg.starts_with('-') && arg.contains('/') {
+                kaggle_kernel_ref = Some(arg.clone());
+                i += 1;
+            }
+        }
+    }
 
     while i < raw_args.len() {
         match raw_args[i].as_str() {
@@ -156,6 +217,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 i += 1;
                 hf_dataset = Some(raw_args.get(i).ok_or("--hf-dataset requires owner/name")?.clone());
             }
+            "--kaggle-dataset" => {
+                i += 1;
+                kaggle_dataset = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--kaggle-dataset requires owner/slug")?
+                        .clone(),
+                );
+            }
             "--kind" => {
                 i += 1;
                 let v = raw_args.get(i).ok_or("--kind requires tabular|text")?;
@@ -175,7 +245,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--backend" => {
                 i += 1;
-                let v = raw_args.get(i).ok_or("--backend requires auto|native|factory")?;
+                let v = raw_args.get(i).ok_or("--backend requires auto|native|factory|kaggle")?;
                 backend = BuildBackend::from_str(v)?;
             }
             "--arch" | "--family" => {
@@ -195,6 +265,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 if swarm_size < 2 {
                     return Err("--swarm-size must be >= 2".to_string());
                 }
+                swarm_size_explicit = true;
             }
             "--passes" => {
                 i += 1;
@@ -235,14 +306,58 @@ fn parse_args() -> Result<CliArgs, String> {
                 export_path = Some(raw_args.get(i).ok_or("--export requires a path")?.clone());
             }
             "--no-export" => no_export = true,
-            "--out-dir" => {
+            "--out-dir" | "--out" => {
                 i += 1;
                 out_dir = raw_args.get(i).ok_or("--out-dir requires a directory")?.clone();
+                out_dir_explicit = true;
             }
             "--dump-roster" => {
                 i += 1;
                 dump_roster_path = Some(raw_args.get(i).ok_or("--dump-roster requires a path")?.clone());
             }
+            "--accelerator" => {
+                i += 1;
+                let v = raw_args
+                    .get(i)
+                    .ok_or("--accelerator requires NvidiaTeslaT4|cpu|TpuV5E8")?;
+                accelerator = KaggleAccelerator::from_str(v)?;
+            }
+            "--public" => kaggle_private = false,
+            "--no-internet" => kaggle_internet = false,
+            "--rounds" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--rounds requires a number")?;
+                kaggle_rounds = v.parse::<usize>().map_err(|_| format!("invalid --rounds '{v}'"))?.max(1);
+            }
+            "--epochs" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--epochs requires a number")?;
+                kaggle_epochs = Some(v.parse::<usize>().map_err(|_| format!("invalid --epochs '{v}'"))?.max(1));
+            }
+            "--slug" => {
+                i += 1;
+                kaggle_slug = Some(raw_args.get(i).ok_or("--slug requires a kernel slug")?.clone());
+            }
+            "--kernel-ref" => {
+                i += 1;
+                kaggle_kernel_ref = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--kernel-ref requires user/slug")?
+                        .clone(),
+                );
+            }
+            "--kaggle-timeout" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--kaggle-timeout requires seconds")?;
+                kaggle_timeout_secs = v.parse::<u64>().map_err(|_| format!("invalid --kaggle-timeout '{v}'"))?;
+            }
+            "--poll-secs" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--poll-secs requires seconds")?;
+                kaggle_poll_secs = v.parse::<u64>().map_err(|_| format!("invalid --poll-secs '{v}'"))?;
+            }
+            "--dry-run" => dry_run = true,
             "--model" => {
                 i += 1;
                 model_path = Some(raw_args.get(i).ok_or("--model requires a JSON path")?.clone());
@@ -283,12 +398,16 @@ fn parse_args() -> Result<CliArgs, String> {
     if no_export {
         export_path = None;
     }
+    if matches!(mode, CommandMode::KaggleBuild) && !swarm_size_explicit {
+        swarm_size = 4;
+    }
 
     Ok(CliArgs {
         mode,
         request,
         data_path,
         hf_dataset,
+        kaggle_dataset,
         data_kind,
         auto_data,
         live_research,
@@ -306,8 +425,19 @@ fn parse_args() -> Result<CliArgs, String> {
         timeout_secs,
         export_path,
         out_dir,
+        out_dir_explicit,
         dump_roster_path,
         verbose,
+        accelerator,
+        kaggle_private,
+        kaggle_internet,
+        kaggle_rounds,
+        kaggle_epochs,
+        kaggle_slug,
+        kaggle_kernel_ref,
+        kaggle_timeout_secs,
+        kaggle_poll_secs,
+        dry_run,
         model_path,
         input_vec,
         input_csv,
@@ -320,45 +450,54 @@ fn parse_args() -> Result<CliArgs, String> {
 
 fn print_help() {
     println!(
-        "swarm-sort v0.4 — Live-Researched AI Model Builder & Code-Synthesizing Swarm Sort (Rust)\n\
+        "swarm-sort v0.5 — Live-Researched AI Model Builder, Code Factory & Kaggle GPU Bridge (Rust)\n\
          \n\
          SUBCOMMANDS:\n\
-           build       Plan & build a whole AI model from --request / --data / --auto-data (default)\n\
-           research    Run Live World Research Stage (arXiv + Hugging Face + GitHub + argon distillation)\n\
-           fetch-data  Discover or download a public Hugging Face dataset with Tier-0 schema validation\n\
-           predict     Run live inference on an exported MLP / MoE / Conv1d model JSON\n\
-           generate    Generate text autoregressively from an exported Transformer LM JSON\n\
-           factory     Run Code-Synthesizing Swarm Sort to emit a complete Python or Rust AI project\n\
-           probe       Check live NVIDIA NIM + Token Harbor API connectivity & model catalogs\n\
+           build          Plan & build an AI model from --request / --data / --auto-data (default)\n\
+           kaggle-build   Train & evolve a PyTorch GPU model on Kaggle T4x2 + Multi-Round Cloud Feedback\n\
+           kaggle-probe   Verify Kaggle CLI, authenticated account, datasets & kernel readiness\n\
+           kaggle-status  Check live status & logs of a Kaggle kernel (<user/slug>)\n\
+           kaggle-pull    Download Kaggle kernel outputs & run local Immutable Tier-0 Critic\n\
+           research       Run Live World Research Stage (arXiv + HF + GitHub + Kaggle + argon)\n\
+           fetch-data     Discover or download a public HF or Kaggle dataset with Tier-0 validation\n\
+           predict        Run live inference on an exported MLP / MoE / Conv1d model JSON\n\
+           generate       Generate text autoregressively from an exported Transformer LM JSON\n\
+           factory        Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
+           probe          Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
          \n\
-         KEY v0.4 RESEARCH & DATA FLAGS:\n\
-           --live-research                         Query live arXiv, HF Hub & GitHub before planning/building\n\
-           --auto-data                             Auto-discover & download a matching public HF dataset\n\
-           --hf-dataset <owner/name>               Download & train directly on a public HF dataset\n\
-           --max-rows <N>                          Max rows to stream from HF Datasets Server (default: 200)\n\
-           --kind <tabular|text>                   Dataset mode for fetch-data\n\
+         KAGGLE GPU BRIDGE FLAGS (v0.5):\n\
+           --kaggle-dataset <owner/slug>           Attach Kaggle dataset to GPU kernel (or fetch locally)\n\
+           --accelerator <NvidiaTeslaT4|cpu|TpuV5E8> Kaggle hardware target (default: NvidiaTeslaT4)\n\
+           --rounds <N>                            Multi-Round Cloud Feedback Loop rounds (default: 1)\n\
+           --epochs <N>                            Epochs / steps per Swarm Sort pair step on GPU\n\
+           --slug <SLUG>                           Custom Kaggle kernel slug (private by default)\n\
+           --public                                Make Kaggle kernel public (default: private)\n\
+           --dry-run                               Generate & py_compile Kaggle bundle without pushing\n\
+           --kaggle-timeout <SECS>                 Max Kaggle run time in seconds (default: 900)\n\
+           --poll-secs <SECS>                      Status polling interval in seconds (default: 10)\n\
          \n\
-         BUILD / FACTORY OPTIONS:\n\
+         RESEARCH, DATA & BUILD OPTIONS:\n\
            --request <TEXT>                        Describe the AI model you want built\n\
+           --live-research                         Query live arXiv, HF, GitHub & Kaggle before building\n\
+           --auto-data                             Auto-discover & attach/download a matching public dataset\n\
+           --hf-dataset <owner/name>               Use a public Hugging Face dataset\n\
            --data <PATH>                           Local dataset (.csv for tabular, .txt for LM)\n\
-           --task <spirals|bitlogic|waveforms|CSV> Explicit built-in or CSV task\n\
            --arch <auto|mlp|moe|conv1d|transformer> Target architecture (default: auto)\n\
-           --backend <auto|native|factory>         Native Rust engine or Code Factory (default: auto)\n\
+           --backend <auto|native|factory|kaggle>  Execution target (default: auto)\n\
            --lang <python|rust>                    Target language for factory mode\n\
-           --swarm-size <N>                        Models in the Swarm Sort line (default: 6)\n\
+           --swarm-size <N>                        Models in the Swarm Sort line\n\
            --passes <P>                            Odd-even parallel sort passes\n\
            --roster <auto|core4|elemental8|dynamic> Elemental swarm topology (default: auto)\n\
            --llm-calls <N|all>                     Live cloud LLM call cap (default: 16)\n\
-           --offline                               Skip cloud APIs (deterministic local-tcb only)\n\
-           --export <PATH>                         Export winning model or research dossier JSON\n\
-           --out-dir <DIR>                         Output directory for factory projects\n\
-           -v, --verbose                           Print every pair's Agent/Route/Critic step"
+           --offline                               Skip cloud LLM APIs (deterministic local-tcb only)\n\
+           --out-dir <DIR>                         Output directory for factory / Kaggle runs\n\
+           -v, --verbose                           Print detailed step / Kaggle log output"
     );
 }
 
 fn print_research_dossier(d: &ResearchDossier) {
     println!("==========================================================================");
-    println!("  LIVE WORLD RESEARCH STAGE (arXiv + Hugging Face Hub + GitHub)");
+    println!("  LIVE WORLD RESEARCH STAGE (arXiv + Hugging Face + GitHub + Kaggle)");
     println!("==========================================================================");
     println!("  Query:        \"{}\"", d.query_used);
     println!("  Distilled by: {}", d.distilled_by);
@@ -366,7 +505,7 @@ fn print_research_dossier(d: &ResearchDossier) {
         println!("  Rec. Arch:    {arch}");
     }
     if let Some(ds) = &d.recommended_dataset_id {
-        println!("  Top HF Data:  {ds}");
+        println!("  Top Data ID:  {ds}");
     }
     if !d.papers.is_empty() {
         println!("\n  [arXiv Papers ({})]", d.papers.len());
@@ -385,6 +524,15 @@ fn print_research_dossier(d: &ResearchDossier) {
         println!("\n  [Open Hugging Face Datasets ({})]", d.hf_datasets.len());
         for ds in d.hf_datasets.iter().take(5) {
             println!("    - {} ({} dl, {} likes)", ds.id, ds.downloads, ds.likes);
+        }
+    }
+    if !d.kaggle_datasets.is_empty() {
+        println!("\n  [Kaggle Public Datasets ({})]", d.kaggle_datasets.len());
+        for kd in d.kaggle_datasets.iter().take(5) {
+            println!(
+                "    - {} ({} dl, usability={:.2}) — {}",
+                kd.ref_id, kd.downloads, kd.usability, kd.title
+            );
         }
     }
     if !d.github_repos.is_empty() {
@@ -417,9 +565,40 @@ fn print_fetched_dataset(f: &FetchedDataset) {
     println!();
 }
 
+fn run_kaggle_probe() {
+    let rep = probe_kaggle();
+    println!("==========================================================================");
+    println!("  SWARM SORT v0.5 — Kaggle GPU & Datasets Bridge Probe");
+    println!("==========================================================================");
+    println!(
+        "  CLI Binary:  {} ({})",
+        rep.cli_path.as_deref().unwrap_or("NOT FOUND"),
+        rep.cli_version.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "  Account:     {}",
+        rep.username.as_deref().unwrap_or("UNAUTHENTICATED")
+    );
+    println!(
+        "  Kernels API: {} (recent kernels visible: {})",
+        if rep.kernels_accessible { "ONLINE" } else { "UNREACHABLE" },
+        rep.recent_kernel_count
+    );
+    println!(
+        "  Datasets:    {} (sample: {})",
+        if rep.datasets_accessible { "ONLINE" } else { "UNREACHABLE" },
+        rep.sample_dataset_ref.as_deref().unwrap_or("none")
+    );
+    println!("  Default GPU: NvidiaTeslaT4 (T4 x2, private=true; override --accelerator cpu|TpuV5E8)");
+    if let Some(err) = rep.error {
+        println!("  Detail:      {err}");
+    }
+    println!("==========================================================================");
+}
+
 fn run_probe(pool: &ProviderPool) {
     println!("==========================================================================");
-    println!("  SWARM SORT v0.4 — Provider Connectivity Probe (Token Harbor + NVIDIA NIM)");
+    println!("  SWARM SORT v0.5 — Provider Connectivity Probe (Token Harbor + NVIDIA NIM)");
     println!("==========================================================================");
     for rep in pool.probe_all() {
         let status_label = if !rep.configured {
@@ -445,6 +624,175 @@ fn run_probe(pool: &ProviderPool) {
         }
     }
     println!("==========================================================================");
+    run_kaggle_probe();
+}
+
+fn resolve_kaggle_arch(req: &str, arch_hint: RequestedArch, dossier: Option<&ResearchDossier>) -> KaggleModelArch {
+    match arch_hint {
+        RequestedArch::Mlp => KaggleModelArch::Mlp,
+        RequestedArch::Moe => KaggleModelArch::Moe,
+        RequestedArch::Conv1d => KaggleModelArch::Conv1d,
+        RequestedArch::TransformerLm => KaggleModelArch::TransformerLm,
+        RequestedArch::Auto => {
+            let low = req.to_ascii_lowercase();
+            if low.contains("transformer")
+                || low.contains("language model")
+                || low.contains("story")
+                || low.contains("stories")
+                || low.contains("text gen")
+                || low.contains("gpt")
+                || low.contains("llm")
+            {
+                return KaggleModelArch::TransformerLm;
+            }
+            if low.contains("moe") || low.contains("expert") || low.contains("router") {
+                return KaggleModelArch::Moe;
+            }
+            if low.contains("conv") || low.contains("cnn") || low.contains("wave") || low.contains("signal") || low.contains("audio") {
+                return KaggleModelArch::Conv1d;
+            }
+            if let Some(rec) = dossier.and_then(|d| d.recommended_arch.as_deref()) {
+                if let Ok(parsed) = KaggleModelArch::from_str(rec) {
+                    return parsed;
+                }
+            }
+            KaggleModelArch::Mlp
+        }
+    }
+}
+
+fn run_kaggle_build_cmd(
+    request: &str,
+    explicit_arch: Option<KaggleModelArch>,
+    dossier: Option<&ResearchDossier>,
+    args: &CliArgs,
+    pool: &ProviderPool,
+) -> Result<(), String> {
+    let arch = explicit_arch.unwrap_or_else(|| resolve_kaggle_arch(request, args.arch, dossier));
+    let mut kaggle_ds = args.kaggle_dataset.clone();
+    let mut hf_ds = args.hf_dataset.clone();
+
+    if kaggle_ds.is_none() && hf_ds.is_none() && args.data_path.is_none() && args.auto_data {
+        let kind = if arch.is_lm() {
+            DatasetDownloadKind::TextCorpus
+        } else {
+            DatasetDownloadKind::TabularCsv
+        };
+        match auto_discover_kaggle_dataset_ref(request, kind, dossier) {
+            Ok(kref) => {
+                println!("Auto-discovered Kaggle dataset for native GPU mount: {kref}");
+                kaggle_ds = Some(kref);
+            }
+            Err(e) => {
+                if arch.is_lm() {
+                    println!("Kaggle text auto-discovery note ({e}); falling back to Hugging Face TinyStories inside Kaggle GPU");
+                    hf_ds = Some("roneneldan/TinyStories".to_string());
+                } else {
+                    eprintln!("warning: --auto-data Kaggle discovery note: {e}");
+                }
+            }
+        }
+    }
+
+    let out_dir = if args.out_dir_explicit {
+        PathBuf::from(&args.out_dir)
+    } else {
+        PathBuf::from("out/kaggle_run")
+    };
+
+    let cfg = KaggleBuildConfig {
+        request: request.to_string(),
+        arch,
+        accelerator: args.accelerator,
+        is_private: args.kaggle_private,
+        enable_internet: args.kaggle_internet,
+        kaggle_dataset: kaggle_ds,
+        hf_dataset: hf_ds,
+        local_data_path: args.data_path.as_ref().map(PathBuf::from),
+        slug: args.kaggle_slug.clone(),
+        swarm_size: args.swarm_size,
+        passes: args.passes.unwrap_or(4),
+        epochs_per_step: args.kaggle_epochs,
+        rounds: args.kaggle_rounds,
+        timeout_secs: args.kaggle_timeout_secs,
+        poll_interval_secs: args.kaggle_poll_secs,
+        dry_run: args.dry_run,
+        out_dir,
+        seed: args.seed,
+        research_brief: dossier.map(ResearchDossier::prompt_brief),
+        verbose: args.verbose,
+    };
+
+    let summary = run_kaggle_build(&cfg, dossier, pool)?;
+    println!("==========================================================================");
+    println!("  KAGGLE GPU BRIDGE SUMMARY ({} rounds, arch={}, accel={})", summary.rounds.len(), summary.arch.name(), summary.accelerator.name());
+    println!("==========================================================================");
+    for r in &summary.rounds {
+        print!("  Round {}: {} | status={}", r.round, r.kernel_ref, r.status.label());
+        if let Some(ref v) = r.verdict {
+            if let Some(ref m) = v.metrics {
+                println!(
+                    " | Tier0={} | test {}: Swarm {:.4} vs Base {:.4} (gain {:+.4}) | GPU={} | params={} | {:.1}s",
+                    if v.passed { "PASS" } else { "FAIL" },
+                    m.metric_name,
+                    m.swarm_test_metric,
+                    m.baseline_test_metric,
+                    m.gain_vs_baseline,
+                    m.gpu_name,
+                    m.param_count,
+                    m.elapsed_secs
+                );
+                if !m.sample_output.is_empty() {
+                    println!("           sample: {}", m.sample_output);
+                }
+            } else {
+                println!(" | Tier0=FAIL ({})", v.reasons.join("; "));
+            }
+        } else {
+            println!();
+        }
+    }
+    if let (Some(cr), Some(cdir)) = (summary.champion_round, &summary.champion_dir) {
+        println!("  Champion: Round {cr} artifacts saved at {}", cdir.display());
+    }
+    println!("  Run Dir:  {}", summary.out_dir.display());
+    println!("==========================================================================");
+    Ok(())
+}
+
+fn run_kaggle_status_cmd(args: &CliArgs) -> Result<(), String> {
+    let kref = args
+        .kaggle_kernel_ref
+        .as_deref()
+        .ok_or("kaggle-status requires <user/slug> (or --kernel-ref <user/slug>)")?;
+    let (st, raw) = check_kaggle_status(kref)?;
+    println!("Kernel: {kref}");
+    println!("Status: {} ({raw})", st.label());
+    if args.verbose {
+        if let Some(logs) = fetch_kaggle_logs(kref) {
+            println!("\n--- Kaggle Execution Logs ---\n{logs}");
+        }
+    }
+    Ok(())
+}
+
+fn run_kaggle_pull_cmd(args: &CliArgs) -> Result<(), String> {
+    let kref = args
+        .kaggle_kernel_ref
+        .as_deref()
+        .ok_or("kaggle-pull requires <user/slug> (or --kernel-ref <user/slug>)")?;
+    let dst = if args.out_dir_explicit {
+        PathBuf::from(&args.out_dir)
+    } else {
+        PathBuf::from("out/kaggle_pulled")
+    };
+    let verdict = pull_and_verify_kaggle_outputs(kref, &dst)?;
+    println!("Pulled Kaggle artifacts for '{kref}' into {}", dst.display());
+    println!("Tier-0 Verdict: {} (beat_baseline={}, ckpt={} bytes)", if verdict.passed { "PASS" } else { "FAIL" }, verdict.beat_baseline, verdict.checkpoint_bytes);
+    for r in &verdict.reasons {
+        println!("  - {r}");
+    }
+    Ok(())
 }
 
 fn run_predict(args: &CliArgs) -> Result<(), String> {
@@ -931,6 +1279,27 @@ fn main() {
             run_probe(&pool);
             Ok(())
         }
+        CommandMode::KaggleProbe => {
+            run_kaggle_probe();
+            Ok(())
+        }
+        CommandMode::KaggleStatus => run_kaggle_status_cmd(&args),
+        CommandMode::KagglePull => run_kaggle_pull_cmd(&args),
+        CommandMode::KaggleBuild => {
+            let req = args
+                .request
+                .as_deref()
+                .unwrap_or("build a GPU-accelerated sparse MoE classifier on Kaggle");
+            let dossier = if args.live_research {
+                let d = run_live_research(req, &pool, args.timeout_secs);
+                print_research_dossier(&d);
+                write_artifact_file("out/research_dossier.json", &d.to_json(), "research dossier");
+                Some(d)
+            } else {
+                None
+            };
+            run_kaggle_build_cmd(req, None, dossier.as_ref(), &args, &pool)
+        }
         CommandMode::Predict => run_predict(&args),
         CommandMode::Generate => run_generate(&args),
         CommandMode::Research => {
@@ -950,7 +1319,9 @@ fn main() {
         CommandMode::FetchData => {
             let kind = args.data_kind.unwrap_or(DatasetDownloadKind::TabularCsv);
             let cache_dir = Path::new("out/datasets");
-            let fetched = if let Some(ds_id) = &args.hf_dataset {
+            let fetched = if let Some(k_ref) = &args.kaggle_dataset {
+                fetch_kaggle_dataset_to_local(k_ref, kind, args.max_rows, cache_dir)
+            } else if let Some(ds_id) = &args.hf_dataset {
                 fetch_hf_dataset_to_local(ds_id, kind, args.max_rows, cache_dir, args.timeout_secs)
             } else {
                 let req = args.request.as_deref().unwrap_or("iris classification");
@@ -987,7 +1358,20 @@ fn main() {
             };
             let mut data_csv = args.data_path.clone().filter(|p| p.ends_with(".csv"));
             if data_csv.is_none() {
-                if let Some(ds_id) = &args.hf_dataset {
+                if let Some(k_ref) = &args.kaggle_dataset {
+                    match fetch_kaggle_dataset_to_local(
+                        k_ref,
+                        DatasetDownloadKind::TabularCsv,
+                        args.max_rows,
+                        Path::new("out/datasets"),
+                    ) {
+                        Ok(fd) => {
+                            print_fetched_dataset(&fd);
+                            data_csv = Some(fd.local_path.to_string_lossy().into_owned());
+                        }
+                        Err(e) => return fail_exit(&e),
+                    }
+                } else if let Some(ds_id) = &args.hf_dataset {
                     let f = fetch_hf_dataset_to_local(
                         ds_id,
                         DatasetDownloadKind::TabularCsv,
@@ -1043,9 +1427,16 @@ fn main() {
                 None
             };
 
-            // Determine blueprint first so we know whether auto-data should fetch Tabular CSV or Text Corpus.
-            let mut resolved_data = args.data_path.clone();
-            if let Some(req) = &req_text {
+            if args.backend == BuildBackend::Kaggle && req_text.is_none() {
+                run_kaggle_build_cmd(
+                    "build a Kaggle GPU model with Swarm Sort",
+                    None,
+                    dossier.as_ref(),
+                    &args,
+                    &pool,
+                )
+            } else if let Some(req) = &req_text {
+                let mut resolved_data = args.data_path.clone();
                 let mut bp = plan_blueprint(
                     req,
                     resolved_data.as_deref(),
@@ -1060,81 +1451,116 @@ fn main() {
                 println!("  Planned by: {}", bp.planned_by);
                 println!("  Decision:   {}\n", bp.rationale);
 
-                let needed_kind = match bp.plan {
-                    ResolvedPlan::NativeTransformerLm { .. } => DatasetDownloadKind::TextCorpus,
-                    _ => DatasetDownloadKind::TabularCsv,
-                };
+                if let ResolvedPlan::KaggleGpu { arch } = bp.plan {
+                    run_kaggle_build_cmd(req, Some(arch), dossier.as_ref(), &args, &pool)
+                } else {
+                    let needed_kind = match bp.plan {
+                        ResolvedPlan::NativeTransformerLm { .. } => DatasetDownloadKind::TextCorpus,
+                        _ => DatasetDownloadKind::TabularCsv,
+                    };
 
+                    if resolved_data.is_none() {
+                        if let Some(k_ref) = &args.kaggle_dataset {
+                            match fetch_kaggle_dataset_to_local(
+                                k_ref,
+                                args.data_kind.unwrap_or(needed_kind),
+                                args.max_rows,
+                                Path::new("out/datasets"),
+                            ) {
+                                Ok(fd) => {
+                                    print_fetched_dataset(&fd);
+                                    resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                                }
+                                Err(e) => return fail_exit(&e),
+                            }
+                        } else if let Some(ds_id) = &args.hf_dataset {
+                            let f = fetch_hf_dataset_to_local(
+                                ds_id,
+                                args.data_kind.unwrap_or(needed_kind),
+                                args.max_rows,
+                                Path::new("out/datasets"),
+                                args.timeout_secs,
+                            );
+                            match f {
+                                Ok(fd) => {
+                                    print_fetched_dataset(&fd);
+                                    resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                                }
+                                Err(e) => return fail_exit(&e),
+                            }
+                        } else if args.auto_data {
+                            match auto_discover_and_fetch_dataset(
+                                req,
+                                args.data_kind.unwrap_or(needed_kind),
+                                dossier.as_ref(),
+                                args.max_rows,
+                                Path::new("out/datasets"),
+                                args.timeout_secs,
+                            ) {
+                                Ok(fd) => {
+                                    print_fetched_dataset(&fd);
+                                    resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                                }
+                                Err(e) => eprintln!("warning: --auto-data fallback ({e})"),
+                            }
+                        }
+                    }
+
+                    // Attach downloaded dataset path into the resolved plan.
+                    if let Some(ref dp) = resolved_data {
+                        match &mut bp.plan {
+                            ResolvedPlan::NativeVector { task, .. } => *task = TaskKind::Csv(dp.clone()),
+                            ResolvedPlan::NativeTransformerLm { corpus_path, .. } => *corpus_path = Some(dp.clone()),
+                            ResolvedPlan::CodeFactory { data_csv, .. } => {
+                                if dp.ends_with(".csv") {
+                                    *data_csv = Some(dp.clone());
+                                }
+                            }
+                            ResolvedPlan::KaggleGpu { .. } => {}
+                        }
+                    }
+
+                    match bp.plan {
+                        ResolvedPlan::NativeVector { family, task } => {
+                            let effective_task = args.task.as_ref().unwrap_or(&task);
+                            run_native_vector(family, effective_task, &args, &pool)
+                        }
+                        ResolvedPlan::NativeTransformerLm {
+                            corpus_path,
+                            d_model,
+                            n_heads,
+                            ctx_len,
+                        } => run_native_lm(corpus_path.as_deref(), d_model, n_heads, ctx_len, &args, &pool),
+                        ResolvedPlan::CodeFactory { lang, data_csv } => run_factory(
+                            req,
+                            dossier.as_ref().map(ResearchDossier::prompt_brief),
+                            lang,
+                            data_csv,
+                            &args,
+                            &pool,
+                        ),
+                        ResolvedPlan::KaggleGpu { arch } => {
+                            run_kaggle_build_cmd(req, Some(arch), dossier.as_ref(), &args, &pool)
+                        }
+                    }
+                }
+            } else if args.arch == RequestedArch::TransformerLm {
+                let mut resolved_data = args.data_path.clone();
                 if resolved_data.is_none() {
-                    if let Some(ds_id) = &args.hf_dataset {
-                        let f = fetch_hf_dataset_to_local(
-                            ds_id,
-                            args.data_kind.unwrap_or(needed_kind),
+                    if let Some(k_ref) = &args.kaggle_dataset {
+                        match fetch_kaggle_dataset_to_local(
+                            k_ref,
+                            DatasetDownloadKind::TextCorpus,
                             args.max_rows,
                             Path::new("out/datasets"),
-                            args.timeout_secs,
-                        );
-                        match f {
+                        ) {
                             Ok(fd) => {
                                 print_fetched_dataset(&fd);
                                 resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
                             }
                             Err(e) => return fail_exit(&e),
                         }
-                    } else if args.auto_data {
-                        match auto_discover_and_fetch_dataset(
-                            req,
-                            args.data_kind.unwrap_or(needed_kind),
-                            dossier.as_ref(),
-                            args.max_rows,
-                            Path::new("out/datasets"),
-                            args.timeout_secs,
-                        ) {
-                            Ok(fd) => {
-                                print_fetched_dataset(&fd);
-                                resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
-                            }
-                            Err(e) => eprintln!("warning: --auto-data fallback ({e})"),
-                        }
-                    }
-                }
-
-                // Attach downloaded dataset path into the resolved plan.
-                if let Some(ref dp) = resolved_data {
-                    match &mut bp.plan {
-                        ResolvedPlan::NativeVector { task, .. } => *task = TaskKind::Csv(dp.clone()),
-                        ResolvedPlan::NativeTransformerLm { corpus_path, .. } => *corpus_path = Some(dp.clone()),
-                        ResolvedPlan::CodeFactory { data_csv, .. } => {
-                            if dp.ends_with(".csv") {
-                                *data_csv = Some(dp.clone());
-                            }
-                        }
-                    }
-                }
-
-                match bp.plan {
-                    ResolvedPlan::NativeVector { family, task } => {
-                        let effective_task = args.task.as_ref().unwrap_or(&task);
-                        run_native_vector(family, effective_task, &args, &pool)
-                    }
-                    ResolvedPlan::NativeTransformerLm {
-                        corpus_path,
-                        d_model,
-                        n_heads,
-                        ctx_len,
-                    } => run_native_lm(corpus_path.as_deref(), d_model, n_heads, ctx_len, &args, &pool),
-                    ResolvedPlan::CodeFactory { lang, data_csv } => run_factory(
-                        req,
-                        dossier.as_ref().map(ResearchDossier::prompt_brief),
-                        lang,
-                        data_csv,
-                        &args,
-                        &pool,
-                    ),
-                }
-            } else if args.arch == RequestedArch::TransformerLm {
-                if resolved_data.is_none() {
-                    if let Some(ds_id) = &args.hf_dataset {
+                    } else if let Some(ds_id) = &args.hf_dataset {
                         match fetch_hf_dataset_to_local(
                             ds_id,
                             DatasetDownloadKind::TextCorpus,
@@ -1152,8 +1578,22 @@ fn main() {
                 }
                 run_native_lm(resolved_data.as_deref(), 16, 2, 24, &args, &pool)
             } else {
+                let mut resolved_data = args.data_path.clone();
                 if resolved_data.is_none() {
-                    if let Some(ds_id) = &args.hf_dataset {
+                    if let Some(k_ref) = &args.kaggle_dataset {
+                        match fetch_kaggle_dataset_to_local(
+                            k_ref,
+                            DatasetDownloadKind::TabularCsv,
+                            args.max_rows,
+                            Path::new("out/datasets"),
+                        ) {
+                            Ok(fd) => {
+                                print_fetched_dataset(&fd);
+                                resolved_data = Some(fd.local_path.to_string_lossy().into_owned());
+                            }
+                            Err(e) => return fail_exit(&e),
+                        }
+                    } else if let Some(ds_id) = &args.hf_dataset {
                         match fetch_hf_dataset_to_local(
                             ds_id,
                             DatasetDownloadKind::TabularCsv,

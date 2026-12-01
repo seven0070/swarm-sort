@@ -1,6 +1,7 @@
 pub mod data_hub;
 pub mod dataset;
 pub mod factory;
+pub mod kaggle_bridge;
 pub mod model;
 pub mod pair;
 pub mod providers;
