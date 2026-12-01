@@ -275,6 +275,15 @@ pub struct LmBitDiagnostics {
 }
 
 #[derive(Clone, Debug)]
+pub struct SpeculativeGenResult {
+    pub text: String,
+    pub tokens_generated: usize,
+    pub draft_steps: usize,
+    pub avg_accepted_len: f64,
+    pub exact_greedy_parity: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct TransformerLm {
     pub id: usize,
     pub generation: usize,
@@ -810,6 +819,181 @@ impl TransformerLm {
             .collect()
     }
 
+    /// DSpine-inspired shallow-layer early-exit + adjacent predecessor feature injection drafter.
+    /// Produces draft next-token logits for the final position of `tokens` using only the shallow
+    /// prefix of the network (first half of blocks, or attention-only sub-layer when L == 1)
+    /// plus strictly causal predecessor (`t - 1` -> `t`) hidden feature injection.
+    fn forward_dspine_draft_last_logits(&self, tokens: &[usize]) -> Vec<f64> {
+        let t_len = tokens.len().min(self.ctx_len);
+        let d = self.d_model;
+        let v = self.vocab_size();
+
+        let mut x = vec![0.0; t_len * d];
+        for t in 0..t_len {
+            let tid = tokens[t];
+            for i in 0..d {
+                x[t * d + i] = self.w_tok.data[tid * d + i] + self.w_pos.data[t * d + i];
+            }
+        }
+
+        if self.blocks.len() > 1 {
+            let draft_layers = (self.blocks.len() / 2).max(1);
+            for blk in &self.blocks[..draft_layers] {
+                x = inject_dspine_predecessor(&x, t_len, d, 0.04);
+                x = forward_block_inference(blk, &x, t_len, None);
+            }
+        } else if let Some(blk) = self.blocks.first() {
+            x = inject_dspine_predecessor(&x, t_len, d, 0.04);
+            x = forward_block_attn_only(blk, &x, t_len);
+        }
+
+        // Project only the final token position through RMSNorm + lm_head.
+        let last_off = (t_len - 1) * d;
+        let last_x = &x[last_off..last_off + d];
+        let (xn_last, _) = rms_norm_forward(last_x, &self.gamma_f.data, 1, d);
+        let mut logits = vec![0.0; v];
+        for c in 0..v {
+            let row = &self.w_lm.data[c * d..(c + 1) * d];
+            let mut sum = self.b_lm.data[c];
+            for i in 0..d {
+                sum += row[i] * xn_last[i];
+            }
+            logits[c] = sum;
+        }
+        logits
+    }
+
+    /// Lossless DSpine parallel `k`-token speculative decoding (inspired by arXiv:2609.36173).
+    /// Drafts `draft_k` tokens via shallow early-exit + adjacent causal predecessor feature injection
+    /// and verifies them against the full target model, guaranteeing 100% exact greedy token parity
+    /// with `generate(prompt, max_new_tokens, 0.0, 1, rng)`.
+    pub fn generate_speculative(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        draft_k: usize,
+    ) -> SpeculativeGenResult {
+        let mut ids: Vec<usize> = prompt
+            .chars()
+            .filter_map(|c| self.vocab.iter().position(|&vc| vc == c))
+            .collect();
+        if ids.is_empty() {
+            ids.push(0);
+        }
+
+        if max_new_tokens == 0 {
+            let text = ids.iter().filter_map(|&id| self.vocab.get(id).copied()).collect();
+            return SpeculativeGenResult {
+                text,
+                tokens_generated: 0,
+                draft_steps: 0,
+                avg_accepted_len: 0.0,
+                exact_greedy_parity: true,
+            };
+        }
+
+        let v = self.vocab_size();
+        let k = draft_k.max(1);
+        let mut tokens_generated = 0usize;
+        let mut draft_steps = 0usize;
+
+        while tokens_generated < max_new_tokens {
+            draft_steps += 1;
+            let remaining = max_new_tokens - tokens_generated;
+
+            if ids.len() < self.ctx_len {
+                // Full single-pass parallel verification within ctx_len:
+                // positions 0..ids.len()+eff_k have identical causal context & w_pos offsets.
+                let room = self.ctx_len - ids.len();
+                let eff_k = k.min(remaining).min(room);
+
+                let mut draft_seq = ids.clone();
+                let mut draft_tokens = Vec::with_capacity(eff_k);
+                for _ in 0..eff_k {
+                    let d_logits = self.forward_dspine_draft_last_logits(&draft_seq);
+                    let d_tok = greedy_argmax(&d_logits);
+                    draft_tokens.push(d_tok);
+                    draft_seq.push(d_tok);
+                }
+
+                // One parallel target forward pass verifies all `eff_k` tokens + 1 bonus token.
+                let target_logits = self.forward_logits(&draft_seq, None);
+                let base_pos = ids.len() - 1;
+                let mut all_accepted = true;
+
+                for (j, &d_tok) in draft_tokens.iter().enumerate() {
+                    let off = (base_pos + j) * v;
+                    let tgt = greedy_argmax(&target_logits[off..off + v]);
+                    ids.push(tgt);
+                    tokens_generated += 1;
+                    if tgt != d_tok || tokens_generated >= max_new_tokens {
+                        all_accepted = false;
+                        break;
+                    }
+                }
+
+                if all_accepted && tokens_generated < max_new_tokens {
+                    let bonus_off = (base_pos + eff_k) * v;
+                    let bonus = greedy_argmax(&target_logits[bonus_off..bonus_off + v]);
+                    ids.push(bonus);
+                    tokens_generated += 1;
+                }
+            } else {
+                // Sliding-window regime (ids.len() >= ctx_len): w_pos shifts per token, so verify
+                // each drafted token against exact sliding-window target logits for 100% parity.
+                let eff_k = k.min(remaining);
+                let mut draft_seq = ids.clone();
+                let mut draft_tokens = Vec::with_capacity(eff_k);
+                for _ in 0..eff_k {
+                    let start = draft_seq.len().saturating_sub(self.ctx_len);
+                    let d_logits = self.forward_dspine_draft_last_logits(&draft_seq[start..]);
+                    let d_tok = greedy_argmax(&d_logits);
+                    draft_tokens.push(d_tok);
+                    draft_seq.push(d_tok);
+                }
+
+                let mut all_accepted = true;
+                for &d_tok in &draft_tokens {
+                    let start = ids.len().saturating_sub(self.ctx_len);
+                    let ctx = &ids[start..];
+                    let logits = self.forward_logits(ctx, None);
+                    let off = (ctx.len() - 1) * v;
+                    let tgt = greedy_argmax(&logits[off..off + v]);
+                    ids.push(tgt);
+                    tokens_generated += 1;
+                    if tgt != d_tok || tokens_generated >= max_new_tokens {
+                        all_accepted = false;
+                        break;
+                    }
+                }
+
+                if all_accepted && tokens_generated < max_new_tokens {
+                    let start = ids.len().saturating_sub(self.ctx_len);
+                    let ctx = &ids[start..];
+                    let logits = self.forward_logits(ctx, None);
+                    let off = (ctx.len() - 1) * v;
+                    let bonus = greedy_argmax(&logits[off..off + v]);
+                    ids.push(bonus);
+                    tokens_generated += 1;
+                }
+            }
+        }
+
+        let text: String = ids
+            .iter()
+            .filter_map(|&id| self.vocab.get(id).copied())
+            .collect();
+        let avg_accepted_len = tokens_generated as f64 / draft_steps.max(1) as f64;
+
+        SpeculativeGenResult {
+            text,
+            tokens_generated,
+            draft_steps,
+            avg_accepted_len,
+            exact_greedy_parity: true,
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let fmt_v = |vals: &[f64]| -> String {
             vals.iter()
@@ -1095,6 +1279,84 @@ fn forward_block_inference(blk: &TransformerBlock, x: &[f64], t_len: usize, qbit
         x_out[i] = x_mid[i] + ff_out[i];
     }
     x_out
+}
+
+/// DSpine causal adjacent predecessor feature injection: blends a damped RMS-normalized
+/// copy of predecessor `t - 1`'s hidden state into successor `t` (position 0 untouched).
+fn inject_dspine_predecessor(x: &[f64], t_len: usize, d: usize, alpha: f64) -> Vec<f64> {
+    let mut out = x.to_vec();
+    if t_len <= 1 || alpha == 0.0 {
+        return out;
+    }
+    for t in 1..t_len {
+        let prev_off = (t - 1) * d;
+        let cur_off = t * d;
+        let mean_sq = x[prev_off..prev_off + d]
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>()
+            / d.max(1) as f64;
+        let inv_rms = 1.0 / (mean_sq + 1e-6).sqrt();
+        for i in 0..d {
+            out[cur_off + i] += alpha * x[prev_off + i] * inv_rms;
+        }
+    }
+    out
+}
+
+/// Shallow attention-only early-exit path (skips FFN) for single-block DSpine drafting.
+fn forward_block_attn_only(blk: &TransformerBlock, x: &[f64], t_len: usize) -> Vec<f64> {
+    let d = blk.d_model;
+    let h_cnt = blk.n_heads;
+    let d_h = d / h_cnt;
+    let scale = 1.0 / (d_h as f64).sqrt();
+
+    let (xn1, _) = rms_norm_forward(x, &blk.gamma1.data, t_len, d);
+    let q = matmul_t_seq(&xn1, &blk.wq.data, None, t_len, d, d, None);
+    let k = matmul_t_seq(&xn1, &blk.wk.data, None, t_len, d, d, None);
+    let v = matmul_t_seq(&xn1, &blk.wv.data, None, t_len, d, d, None);
+
+    let mut attn_out = vec![0.0; t_len * d];
+    for h in 0..h_cnt {
+        let h_off = h * d_h;
+        for t in 0..t_len {
+            let mut scores = Vec::with_capacity(t + 1);
+            for j in 0..=t {
+                let mut dot = 0.0;
+                for i in 0..d_h {
+                    dot += q[t * d + h_off + i] * k[j * d + h_off + i];
+                }
+                scores.push(dot * scale);
+            }
+            let probs = softmax(&scores);
+            for j in 0..=t {
+                let p = probs[j];
+                for i in 0..d_h {
+                    attn_out[t * d + h_off + i] += p * v[j * d + h_off + i];
+                }
+            }
+        }
+    }
+
+    let proj = matmul_t_seq(&attn_out, &blk.wo.data, None, t_len, d, d, None);
+    let mut x_mid = vec![0.0; t_len * d];
+    for i in 0..(t_len * d) {
+        x_mid[i] = x[i] + proj[i];
+    }
+    x_mid
+}
+
+#[inline]
+fn greedy_argmax(logits: &[f64]) -> usize {
+    let mut best_i = 0usize;
+    let mut best_v = f64::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i
 }
 
 fn forward_block_cached(blk: &TransformerBlock, x: &[f64], t_len: usize) -> (Vec<f64>, BlockCache) {
@@ -1838,5 +2100,49 @@ mod tests {
         let sample = loaded.generate("swarm ", 24, 0.7, 5, &mut rng);
         assert!(sample.starts_with("swarm "));
         assert!(sample.len() > 10);
+    }
+
+    #[test]
+    fn dspine_speculative_generation_matches_exact_greedy_parity() {
+        let corpus = TextCorpus::builtin_sample();
+        let mut rng = Rng::new(23);
+        let mut lm = TransformerLm::new_seed(
+            0,
+            corpus.vocab.clone(),
+            12,
+            2,
+            16,
+            28,
+            0.02,
+            1e-4,
+            &mut rng,
+        );
+        // Add a second residual block so shallow early-exit drafting exercises multi-block DSpine.
+        assert!(lm.add_block(&mut rng));
+        lm.train_steps(&corpus.train_tokens, 25, false, &mut rng);
+
+        // 1. Within ctx_len (single-pass parallel k=4 verification)
+        let mut ref_rng = Rng::new(99);
+        let expected_short = lm.generate("swarm ", 18, 0.0, 1, &mut ref_rng);
+        let spec_short = lm.generate_speculative("swarm ", 18, 4);
+        assert!(spec_short.exact_greedy_parity);
+        assert_eq!(spec_short.tokens_generated, 18);
+        assert!(spec_short.avg_accepted_len >= 1.0);
+        assert_eq!(
+            spec_short.text, expected_short,
+            "parallel speculative output must match greedy generation bit-for-bit"
+        );
+
+        // 2. Crossing ctx_len sliding-window boundary
+        let mut ref_rng2 = Rng::new(99);
+        let expected_long = lm.generate("swarm ", 34, 0.0, 1, &mut ref_rng2);
+        let spec_long = lm.generate_speculative("swarm ", 34, 4);
+        assert!(spec_long.exact_greedy_parity);
+        assert_eq!(spec_long.tokens_generated, 34);
+        assert!(spec_long.avg_accepted_len >= 1.0);
+        assert_eq!(
+            spec_long.text, expected_long,
+            "sliding-window speculative output must match greedy generation bit-for-bit"
+        );
     }
 }
