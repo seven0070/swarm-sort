@@ -4,7 +4,7 @@
 //! - Token Harbor (`https://tokenharbor.ai/v1`, key: `TOKEN_HARBOR_API_KEY`)
 //!   Models: `mimo-v2.6-flash:free`, `deepseek-v4.1-flash:free`, `qwen3.8-27b`, `inkling-2-small`
 //! - NVIDIA NIM (`https://integrate.api.nvidia.com/v1`, key: `NVIDIA_NIM_API_KEY` or `NVIDIA_API_KEY`)
-//!   Models: Nemotron, DeepSeek-R1, Qwen Coder, Llama 3.3 (all env-configurable)
+//!   Models: Nemotron, Kimi-K3.1-Pro, DeepSeek-R1, Qwen Coder, Llama 3.3 (all env-configurable)
 //! - Local TCB (`local-tcb`): deterministic Rust engine always available as zero-latency fallback
 //!
 //! Security:
@@ -413,6 +413,11 @@ enum CallError {
     Parse(String),
 }
 
+fn needs_disable_thinking_kwargs(provider: ProviderId, model: &str) -> bool {
+    provider == ProviderId::NvidiaNim
+        && (model.contains("nemotron-3") || model.contains("kimi-k3"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn call_openai_chat(
     provider: ProviderId,
@@ -426,7 +431,7 @@ fn call_openai_chat(
     timeout_secs: u64,
 ) -> Result<String, CallError> {
     let url = format!("{base_url}/chat/completions");
-    let extra_kwargs = if provider == ProviderId::NvidiaNim && model.contains("nemotron-3") {
+    let extra_kwargs = if needs_disable_thinking_kwargs(provider, model) {
         ",\"chat_template_kwargs\":{\"enable_thinking\":false}"
     } else {
         ""
@@ -784,6 +789,34 @@ mod tests {
         assert_eq!(
             ids,
             vec!["mimo-v2.6-flash:free", "deepseek-v4.1-flash:free", "inkling-2-small"]
+        );
+    }
+
+    #[test]
+    fn nim_fast_json_kwargs_applies_to_nemotron3_and_kimi_k3() {
+        assert!(needs_disable_thinking_kwargs(
+            ProviderId::NvidiaNim,
+            "nvidia/nemotron-3-ultra-550b-a55b"
+        ));
+        assert!(needs_disable_thinking_kwargs(
+            ProviderId::NvidiaNim,
+            "moonshotai/kimi-k3.1-pro"
+        ));
+        assert!(!needs_disable_thinking_kwargs(
+            ProviderId::TokenHarbor,
+            "moonshotai/kimi-k3.1-pro"
+        ));
+        assert!(!needs_disable_thinking_kwargs(
+            ProviderId::NvidiaNim,
+            "meta/llama-3.3-70b-instruct"
+        ));
+
+        // Verify reasoning_content fallback remains intact when content is empty.
+        let reasoning_only = r#"{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"{\"action\":\"bit_refine\"}"}}]}"#;
+        let extracted = extract_chat_content(reasoning_only).expect("reasoning fallback");
+        assert_eq!(
+            extract_json_string_for_key(&extracted, "action").as_deref(),
+            Some("bit_refine")
         );
     }
 }

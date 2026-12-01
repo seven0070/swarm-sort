@@ -105,6 +105,7 @@ pub struct NimModels {
     pub reasoning: String,
     pub lightning: String,
     pub bolt: String,
+    pub kimi: String,
 }
 
 impl NimModels {
@@ -127,6 +128,7 @@ impl NimModels {
                 "nvidia/nemotron-3.5-lightning-30b-a3b",
             ),
             bolt: env_or("NVIDIA_NIM_FAST_MODEL", "nvidia/nemotron-3.5-bolt-e4b"),
+            kimi: env_or("NVIDIA_NIM_KIMI_MODEL", "moonshotai/kimi-k3.1-pro"),
         }
     }
 }
@@ -294,6 +296,7 @@ fn build_core4(nim: &NimModels, th: &TokenHarborModels) -> Vec<SwarmAgent> {
         neon_routes.push(ModelRoute::new(ProviderId::TokenHarbor, m));
     }
     neon_routes.push(ModelRoute::new(ProviderId::NvidiaNim, &nim.ultra));
+    neon_routes.push(ModelRoute::new(ProviderId::NvidiaNim, &nim.kimi));
     neon_routes.push(ModelRoute::new(ProviderId::NvidiaNim, &nim.super_vl));
     neon_routes.push(ModelRoute::new(ProviderId::TokenHarbor, &th.coder_free));
     neon_routes.push(ModelRoute::local());
@@ -303,12 +306,13 @@ fn build_core4(nim: &NimModels, th: &TokenHarborModels) -> Vec<SwarmAgent> {
         argon_routes.push(ModelRoute::new(ProviderId::TokenHarbor, m));
     }
     argon_routes.push(ModelRoute::new(ProviderId::NvidiaNim, &nim.reasoning));
+    argon_routes.push(ModelRoute::new(ProviderId::NvidiaNim, &nim.kimi));
     argon_routes.push(ModelRoute::new(ProviderId::NvidiaNim, &nim.super_vl));
     argon_routes.push(ModelRoute::new(ProviderId::TokenHarbor, &th.coder_free));
     argon_routes.push(ModelRoute::local());
 
     vec![
-        // 1. neon — Lead Architect (NVIDIA NIM Nemotron-3-Ultra-550B -> Super-VL-120B -> Token Harbor DeepSeek V4.1 -> Local)
+        // 1. neon — Lead Architect (NVIDIA NIM Nemotron-3-Ultra-550B -> Kimi-K3.1-Pro -> Super-VL-120B -> Token Harbor DeepSeek V4.1 -> Local)
         SwarmAgent {
             name: "neon".to_string(),
             role: AgentRole::Architect,
@@ -379,7 +383,7 @@ fn build_extra4(nim: &NimModels, th: &TokenHarborModels) -> Vec<SwarmAgent> {
                 ModelRoute::local(),
             ],
         },
-        // 7. boron — Pairwise Graft Specialist (NVIDIA NIM Super-VL 120B -> Token Harbor DeepSeek V4.1 -> Local)
+        // 7. boron — Pairwise Graft Specialist (NVIDIA NIM Super-VL 120B -> Kimi-K3.1-Pro -> Token Harbor DeepSeek V4.1 -> Local)
         SwarmAgent {
             name: "boron".to_string(),
             role: AgentRole::GraftSpecialist,
@@ -387,6 +391,7 @@ fn build_extra4(nim: &NimModels, th: &TokenHarborModels) -> Vec<SwarmAgent> {
             preferred_work: vec![WorkKind::PairwiseGraft, WorkKind::GrowWidth],
             routes: vec![
                 ModelRoute::new(ProviderId::NvidiaNim, &nim.super_vl),
+                ModelRoute::new(ProviderId::NvidiaNim, &nim.kimi),
                 ModelRoute::new(ProviderId::TokenHarbor, &th.coder_free),
                 ModelRoute::local(),
             ],
@@ -837,6 +842,25 @@ mod tests {
                 assert_eq!(finetune_steps, 85);
             }
             other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nim_kimi_route_is_configured_on_neon_argon_and_boron() {
+        let nim = NimModels::from_env();
+        assert!(!nim.kimi.is_empty());
+        let expected_route = ModelRoute::new(ProviderId::NvidiaNim, &nim.kimi);
+        let roster = SwarmRoster::build(RosterMode::Elemental8, 8, 8, 4);
+        for agent_name in ["neon", "argon", "boron"] {
+            let agent = roster
+                .agents
+                .iter()
+                .find(|a| a.name == agent_name)
+                .unwrap_or_else(|| panic!("missing agent {agent_name}"));
+            assert!(
+                agent.routes.contains(&expected_route),
+                "agent '{agent_name}' should include Kimi-K3.1-Pro NIM route"
+            );
         }
     }
 }

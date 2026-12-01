@@ -13,7 +13,7 @@ use swarm_sort::kaggle_bridge::{
     check_kaggle_status, fetch_kaggle_logs, probe_kaggle, pull_and_verify_kaggle_outputs,
     run_kaggle_build, KaggleAccelerator, KaggleBuildConfig, KaggleModelArch,
 };
-use swarm_sort::model::{ModelFamily, NeuralModel};
+use swarm_sort::model::{ModelFamily, NeuralModel, QuantMode};
 use swarm_sort::providers::{load_dotenv_if_present, ProviderPool};
 use swarm_sort::research_web::{run_live_research, ResearchDossier};
 use swarm_sort::researcher::WorkKind;
@@ -27,6 +27,7 @@ enum CommandMode {
     Build,
     Predict,
     Generate,
+    QuantBench,
     Factory,
     Research,
     FetchData,
@@ -75,7 +76,7 @@ struct CliArgs {
     kaggle_timeout_secs: u64,
     kaggle_poll_secs: u64,
     dry_run: bool,
-    // Predict / Generate options
+    // Predict / Generate / QuantBench options
     model_path: Option<String>,
     input_vec: Option<String>,
     input_csv: Option<String>,
@@ -83,6 +84,9 @@ struct CliArgs {
     tokens: usize,
     temperature: f64,
     top_k: usize,
+    speculative: bool,
+    draft_k: usize,
+    quant_mode: Option<QuantMode>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -102,6 +106,10 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "generate" | "gen" | "chat" => {
                 mode = CommandMode::Generate;
+                i = 1;
+            }
+            "quant-bench" | "quant" => {
+                mode = CommandMode::QuantBench;
                 i = 1;
             }
             "factory" | "synth" => {
@@ -187,6 +195,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut tokens = 96usize;
     let mut temperature = 0.7f64;
     let mut top_k = 8usize;
+    let mut speculative = false;
+    let mut draft_k = 4usize;
+    let mut quant_mode: Option<QuantMode> = None;
 
     // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
     if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
@@ -389,6 +400,23 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = raw_args.get(i).ok_or("--top-k requires a number")?;
                 top_k = v.parse::<usize>().map_err(|_| format!("invalid --top-k '{v}'"))?;
             }
+            "--speculative" | "--dspine" => speculative = true,
+            "--draft-k" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--draft-k requires a number")?;
+                draft_k = v.parse::<usize>().map_err(|_| format!("invalid --draft-k '{v}'"))?.max(1);
+            }
+            "--quant" => {
+                i += 1;
+                let v = raw_args
+                    .get(i)
+                    .ok_or("--quant requires none|ternary|int2|int8|all")?;
+                if v.eq_ignore_ascii_case("all") {
+                    quant_mode = None;
+                } else {
+                    quant_mode = Some(QuantMode::from_str(v)?);
+                }
+            }
             "-v" | "--verbose" => verbose = true,
             unknown => return Err(format!("unknown argument '{unknown}' (try --help)")),
         }
@@ -445,15 +473,19 @@ fn parse_args() -> Result<CliArgs, String> {
         tokens,
         temperature,
         top_k,
+        speculative,
+        draft_k,
+        quant_mode,
     })
 }
 
 fn print_help() {
     println!(
-        "swarm-sort v0.5 — Live-Researched AI Model Builder, Code Factory & Kaggle GPU Bridge (Rust)\n\
+        "swarm-sort v0.6 — Live-Researched AI Model Builder, Frontier Inference, Code Factory & Kaggle GPU Bridge (Rust)\n\
          \n\
          SUBCOMMANDS:\n\
            build          Plan & build an AI model from --request / --data / --auto-data (default)\n\
+           quant-bench    Benchmark selective precision quantization (ternary158 / int2 / int8) on an exported model\n\
            kaggle-build   Train & evolve a PyTorch GPU model on Kaggle T4x2 + Multi-Round Cloud Feedback\n\
            kaggle-probe   Verify Kaggle CLI, authenticated account, datasets & kernel readiness\n\
            kaggle-status  Check live status & logs of a Kaggle kernel (<user/slug>)\n\
@@ -461,11 +493,16 @@ fn print_help() {
            research       Run Live World Research Stage (arXiv + HF + GitHub + Kaggle + argon)\n\
            fetch-data     Discover or download a public HF or Kaggle dataset with Tier-0 validation\n\
            predict        Run live inference on an exported MLP / MoE / Conv1d model JSON\n\
-           generate       Generate text autoregressively from an exported Transformer LM JSON\n\
+           generate       Generate text from an exported Transformer LM JSON (supports --speculative DSpine)\n\
            factory        Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
            probe          Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
          \n\
-         KAGGLE GPU BRIDGE FLAGS (v0.5):\n\
+         FRONTIER INFERENCE & QUANTIZATION FLAGS (v0.6):\n\
+           --quant <ternary|int2|int8|all>         Selective quantization mode for `quant-bench` (default: all)\n\
+           --speculative                           Use DSpine k-token lossless speculative drafting in `generate`\n\
+           --draft-k <K>                           Draft length for `--speculative` (default: 4)\n\
+         \n\
+         KAGGLE GPU BRIDGE FLAGS (v0.6):\n\
            --kaggle-dataset <owner/slug>           Attach Kaggle dataset to GPU kernel (or fetch locally)\n\
            --accelerator <NvidiaTeslaT4|cpu|TpuV5E8> Kaggle hardware target (default: NvidiaTeslaT4)\n\
            --rounds <N>                            Multi-Round Cloud Feedback Loop rounds (default: 1)\n\
@@ -482,6 +519,7 @@ fn print_help() {
            --auto-data                             Auto-discover & attach/download a matching public dataset\n\
            --hf-dataset <owner/name>               Use a public Hugging Face dataset\n\
            --data <PATH>                           Local dataset (.csv for tabular, .txt for LM)\n\
+           --task <spirals|bitlogic|waveforms>     Built-in benchmark task for `build` or `quant-bench`\n\
            --arch <auto|mlp|moe|conv1d|transformer> Target architecture (default: auto)\n\
            --backend <auto|native|factory|kaggle>  Execution target (default: auto)\n\
            --lang <python|rust>                    Target language for factory mode\n\
@@ -568,7 +606,7 @@ fn print_fetched_dataset(f: &FetchedDataset) {
 fn run_kaggle_probe() {
     let rep = probe_kaggle();
     println!("==========================================================================");
-    println!("  SWARM SORT v0.5 — Kaggle GPU & Datasets Bridge Probe");
+    println!("  SWARM SORT v0.6 — Kaggle GPU & Datasets Bridge Probe");
     println!("==========================================================================");
     println!(
         "  CLI Binary:  {} ({})",
@@ -598,7 +636,7 @@ fn run_kaggle_probe() {
 
 fn run_probe(pool: &ProviderPool) {
     println!("==========================================================================");
-    println!("  SWARM SORT v0.5 — Provider Connectivity Probe (Token Harbor + NVIDIA NIM)");
+    println!("  SWARM SORT v0.6 — Provider Connectivity Probe (Token Harbor + NVIDIA NIM)");
     println!("==========================================================================");
     for rep in pool.probe_all() {
         let status_label = if !rep.configured {
@@ -742,6 +780,29 @@ fn run_kaggle_build_cmd(
                     m.param_count,
                     m.elapsed_secs
                 );
+                if let (Some(bpw), Some(cx)) = (m.eff_bpw, m.compression_x) {
+                    let qm = m.quant_mode.as_deref().unwrap_or("selective");
+                    let q_metric = m
+                        .quant_test_metric
+                        .map(|v| format!(" | quant_metric={v:.4}"))
+                        .unwrap_or_default();
+                    let q_cos = m
+                        .quant_logit_cosine
+                        .map(|v| format!(" | logit_cos={v:.4}"))
+                        .unwrap_or_default();
+                    println!(
+                        "           quant[{qm}]: eff_bpw={bpw:.2} ({cx:.2}x vs BF16){q_metric}{q_cos}"
+                    );
+                }
+                if let (Some(acc_len), Some(spd)) = (m.dspine_avg_accepted_len, m.dspine_speedup_x) {
+                    let parity = m
+                        .dspine_exact_parity
+                        .map(|p| if p { "EXACT" } else { "DIFF" })
+                        .unwrap_or("n/a");
+                    println!(
+                        "           dspine[k=4]: avg_accepted_len={acc_len:.2} | speedup={spd:.2}x | parity={parity}"
+                    );
+                }
                 if !m.sample_output.is_empty() {
                     println!("           sample: {}", m.sample_output);
                 }
@@ -876,12 +937,28 @@ fn run_generate(args: &CliArgs) -> Result<(), String> {
     let raw = fs::read_to_string(model_path)
         .map_err(|e| format!("could not read LM checkpoint '{model_path}': {e}"))?;
     let lm = TransformerLm::from_json(&raw)?;
-    let mut rng = Rng::new(args.seed);
     println!(
         "Loaded Transformer LM: {} (params={})",
         lm.architecture_summary(),
         lm.param_count()
     );
+    if args.speculative {
+        let res = lm.generate_speculative(&args.prompt, args.tokens, args.draft_k);
+        println!(
+            "Prompt: {:?} | mode=DSpine-speculative (k={}) | tokens={} | draft_steps={} | avg_accepted_len={:.2} | greedy_parity={}",
+            args.prompt,
+            args.draft_k,
+            res.tokens_generated,
+            res.draft_steps,
+            res.avg_accepted_len,
+            if res.exact_greedy_parity { "EXACT" } else { "DIFF" }
+        );
+        println!("--------------------------------------------------------------------------");
+        println!("{}", res.text);
+        println!("--------------------------------------------------------------------------");
+        return Ok(());
+    }
+    let mut rng = Rng::new(args.seed);
     println!(
         "Prompt: {:?} | tokens={} | temp={:.2} | top_k={}",
         args.prompt, args.tokens, args.temperature, args.top_k
@@ -890,6 +967,81 @@ fn run_generate(args: &CliArgs) -> Result<(), String> {
     let generated = lm.generate(&args.prompt, args.tokens, args.temperature, args.top_k, &mut rng);
     println!("{generated}");
     println!("--------------------------------------------------------------------------");
+    Ok(())
+}
+
+fn run_quant_bench(args: &CliArgs) -> Result<(), String> {
+    let model_path = args.model_path.as_deref().unwrap_or("out/champion_model.json");
+    let raw = fs::read_to_string(model_path)
+        .map_err(|e| format!("could not read model '{model_path}': {e}"))?;
+    let model = NeuralModel::from_json(&raw)?;
+
+    let task = if let Some(dp) = &args.data_path {
+        TaskKind::Csv(dp.clone())
+    } else if let Some(t) = &args.task {
+        t.clone()
+    } else if model.family == ModelFamily::Conv1d || model.input_dim == 16 {
+        TaskKind::Waveforms
+    } else if model.input_dim == 5 {
+        TaskKind::BitLogic
+    } else {
+        TaskKind::Spirals
+    };
+    let dataset = Dataset::load(&task, args.seed)?;
+    if dataset.input_dim != model.input_dim {
+        return Err(format!(
+            "dataset '{}' has input_dim={} but model '{}' expects input_dim={}",
+            dataset.name, dataset.input_dim, model_path, model.input_dim
+        ));
+    }
+
+    let modes: Vec<QuantMode> = match args.quant_mode {
+        Some(m) => vec![m],
+        None => vec![
+            QuantMode::Ternary158,
+            QuantMode::Int2Exl3,
+            QuantMode::Int8Block32,
+        ],
+    };
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v0.6 — Selective Precision Quantization Benchmark");
+    println!("==========================================================================");
+    println!(
+        "  Model:   {} [family={}, params={}]",
+        model.architecture_summary(),
+        model.family.name(),
+        model.param_count()
+    );
+    println!(
+        "  Dataset: {} [{}] (test={})",
+        dataset.name,
+        task.name(),
+        dataset.test.len()
+    );
+    println!("--------------------------------------------------------------------------");
+    println!(
+        "  {:<13} | {:>10} | {:>10} | {:>7} | {:>7} | {:>13} | {:>13} | {:>8}",
+        "Mode", "Compressed", "Protected", "EffBPW", "CompX", "Acc Pre->Post", "Loss Pre->Post", "LogitCos"
+    );
+    println!("--------------------------------------------------------------------------");
+    for mode in modes {
+        let rep = model.benchmark_selective_quantization(mode, &dataset);
+        println!(
+            "  {:<13} | {:>10} | {:>10} | {:>7.2} | {:>6.2}x | {:>5.1}%->{:>5.1}% | {:>5.3}->{:>6.3} | {:>8.4}",
+            rep.mode.name(),
+            rep.compressed_params,
+            rep.protected_params,
+            rep.eff_bpw,
+            rep.compression_x,
+            rep.pre_acc * 100.0,
+            rep.post_acc * 100.0,
+            rep.pre_loss,
+            rep.post_loss,
+            rep.logit_cosine
+        );
+    }
+    println!("==========================================================================");
     Ok(())
 }
 
@@ -905,7 +1057,7 @@ fn run_native_vector(
 
     println!("==========================================================================");
     println!(
-        "  SWARM SORT v0.4 — Native {} Builder (Hybrid Elemental Swarm)",
+        "  SWARM SORT v0.6 — Native {} Builder (Hybrid Elemental Swarm)",
         family.name().to_uppercase()
     );
     println!("==========================================================================");
@@ -1081,7 +1233,7 @@ fn run_native_lm(
     let passes = args.passes.unwrap_or(6);
 
     println!("==========================================================================");
-    println!("  SWARM SORT v0.4 — Native Causal Transformer LM Builder (Pure Rust)");
+    println!("  SWARM SORT v0.6 — Native Causal Transformer LM Builder (Pure Rust)");
     println!("==========================================================================");
     println!(
         "Corpus:    {} | vocab={} | tokens train={} val={} test={}",
@@ -1183,7 +1335,7 @@ fn run_factory(
 
     println!("==========================================================================");
     println!(
-        "  SWARM SORT v0.4 — Code-Synthesizing AI Model Factory ({})",
+        "  SWARM SORT v0.6 — Code-Synthesizing AI Model Factory ({})",
         lang.name().to_uppercase()
     );
     println!("==========================================================================");
@@ -1302,6 +1454,7 @@ fn main() {
         }
         CommandMode::Predict => run_predict(&args),
         CommandMode::Generate => run_generate(&args),
+        CommandMode::QuantBench => run_quant_bench(&args),
         CommandMode::Research => {
             let req = args
                 .request

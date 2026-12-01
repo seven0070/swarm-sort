@@ -148,6 +148,171 @@ pub fn quantize_mantissa_bits(value: f64, keep_mantissa_bits: u32) -> f64 {
     f64::from_bits(rounded)
 }
 
+/// Selective precision quantization modes inspired by Kimi-K3.1-Pro (`kda-all`),
+/// Bonsai 1.58-bit ternary, EXL3 2-bit block-32, and `llm.asm` Q8_0 block-32 INT8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantMode {
+    None,
+    Ternary158,
+    Int2Exl3,
+    Int8Block32,
+}
+
+impl QuantMode {
+    pub fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "fp" | "bf16" | "fp16" | "fp64" => Ok(Self::None),
+            "ternary" | "ternary158" | "1.58" | "1.58bit" | "bonsai" => Ok(Self::Ternary158),
+            "int2" | "int2exl3" | "int2_exl3" | "exl3" | "2bit" | "2" => Ok(Self::Int2Exl3),
+            "int8" | "int8block32" | "int8_block32" | "q8" | "q8_0" | "8bit" | "8" => {
+                Ok(Self::Int8Block32)
+            }
+            other => Err(format!(
+                "unknown --quant '{other}' (expected none, ternary, int2, or int8)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ternary158 => "ternary158",
+            Self::Int2Exl3 => "int2_exl3",
+            Self::Int8Block32 => "int8_block32",
+        }
+    }
+
+    /// Effective bits per compressed weight (including block-32 FP16 scale overhead where applicable).
+    pub fn bits_per_weight(self) -> f64 {
+        match self {
+            Self::None => 16.0,
+            Self::Ternary158 => 1.585,
+            Self::Int2Exl3 => 2.5,
+            Self::Int8Block32 => 8.5,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuantReport {
+    pub mode: QuantMode,
+    pub total_params: usize,
+    pub compressed_params: usize,
+    pub protected_params: usize,
+    pub eff_bpw: f64,
+    pub compression_x: f64,
+    pub pre_acc: f64,
+    pub post_acc: f64,
+    pub pre_loss: f64,
+    pub post_loss: f64,
+    pub logit_cosine: f64,
+}
+
+fn quantize_matrix_ternary158(weights: &mut [f64], rows: usize, cols: usize) {
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    for r in 0..rows {
+        let start = r * cols;
+        let end = (start + cols).min(weights.len());
+        if start >= end {
+            break;
+        }
+        let row = &mut weights[start..end];
+        let gamma = row.iter().map(|w| w.abs()).sum::<f64>() / row.len() as f64;
+        if gamma < 1e-12 {
+            row.fill(0.0);
+            continue;
+        }
+        for w in row.iter_mut() {
+            let q = (*w / gamma).round().clamp(-1.0, 1.0);
+            *w = q * gamma;
+        }
+    }
+}
+
+fn quantize_slice_int2_exl3(weights: &mut [f64]) {
+    for chunk in weights.chunks_mut(32) {
+        let max_abs = chunk.iter().map(|w| w.abs()).fold(0.0_f64, f64::max);
+        if max_abs < 1e-12 {
+            chunk.fill(0.0);
+            continue;
+        }
+        // Symmetric 4-level codebook {-1.5, -0.5, +0.5, +1.5} * scale with 2-step Lloyd-Max scale fit.
+        let rms = (chunk.iter().map(|w| w * w).sum::<f64>() / chunk.len() as f64).sqrt();
+        let mut scale = rms.max(max_abs / 2.0);
+        let mut codes = [0.0_f64; 32];
+        for _ in 0..3 {
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for (idx, &w) in chunk.iter().enumerate() {
+                let norm = w / scale.max(1e-12);
+                let q = if norm <= -1.0 {
+                    -1.5
+                } else if norm < 0.0 {
+                    -0.5
+                } else if norm < 1.0 {
+                    0.5
+                } else {
+                    1.5
+                };
+                codes[idx] = q;
+                num += w * q;
+                den += q * q;
+            }
+            if den > 1e-12 {
+                scale = (num / den).abs().max(1e-12);
+            }
+        }
+        for (idx, w) in chunk.iter_mut().enumerate() {
+            *w = codes[idx] * scale;
+        }
+    }
+}
+
+fn quantize_slice_int8_block32(weights: &mut [f64]) {
+    for chunk in weights.chunks_mut(32) {
+        let max_abs = chunk.iter().map(|w| w.abs()).fold(0.0_f64, f64::max);
+        if max_abs < 1e-12 {
+            chunk.fill(0.0);
+            continue;
+        }
+        let scale = max_abs / 127.0;
+        for w in chunk.iter_mut() {
+            let q = (*w / scale).round().clamp(-127.0, 127.0);
+            *w = q * scale;
+        }
+    }
+}
+
+fn quantize_weights_matrix(weights: &mut [f64], rows: usize, cols: usize, mode: QuantMode) {
+    match mode {
+        QuantMode::None => {}
+        QuantMode::Ternary158 => quantize_matrix_ternary158(weights, rows, cols),
+        QuantMode::Int2Exl3 => quantize_slice_int2_exl3(weights),
+        QuantMode::Int8Block32 => quantize_slice_int8_block32(weights),
+    }
+}
+
+fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
+    let mut dot = 0.0;
+    let mut na = 0.0;
+    let mut nb = 0.0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom > 1e-12 {
+        (dot / denom).clamp(-1.0, 1.0)
+    } else if na < 1e-12 && nb < 1e-12 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub in_dim: usize,
@@ -1537,6 +1702,114 @@ impl NeuralModel {
         improved_count
     }
 
+    /// Kimi-K3.1-Pro (`kda-all`) selective precision quantization:
+    /// - For `ModelFamily::Moe`: quantizes ONLY routed expert weight matrices (`moe.expert_w`),
+    ///   keeping routers (`gate_w`/`gate_b`), expert biases, hidden/output layers at 100% full precision.
+    /// - For `ModelFamily::Mlp`: quantizes hidden dense weights while keeping input stem (when depth >= 3),
+    ///   output head, and all biases at 100% full precision.
+    /// - For `ModelFamily::Conv1d`: quantizes hidden dense weights while keeping `conv1d` input stem,
+    ///   output head, and all biases at 100% full precision.
+    ///
+    /// Returns `(quantized_model, compressed_params, protected_params)`.
+    pub fn quantize_selective(&self, mode: QuantMode) -> (NeuralModel, usize, usize) {
+        let mut q = self.clone();
+        let total = q.param_count();
+        if mode == QuantMode::None {
+            return (q, 0, total);
+        }
+
+        let mut compressed = 0usize;
+        match q.family {
+            ModelFamily::Moe => {
+                if let Some(ref mut m) = q.moe {
+                    let rows = m.out_dim;
+                    let cols = m.in_dim;
+                    for ew in &mut m.expert_w {
+                        quantize_weights_matrix(ew, rows, cols, mode);
+                        compressed += ew.len();
+                    }
+                }
+            }
+            ModelFamily::Mlp => {
+                let n_layers = q.layers.len();
+                if n_layers >= 3 {
+                    for layer in &mut q.layers[1..n_layers - 1] {
+                        quantize_weights_matrix(&mut layer.weights, layer.out_dim, layer.in_dim, mode);
+                        compressed += layer.weights.len();
+                    }
+                } else if n_layers == 2 {
+                    let layer = &mut q.layers[0];
+                    quantize_weights_matrix(&mut layer.weights, layer.out_dim, layer.in_dim, mode);
+                    compressed += layer.weights.len();
+                }
+            }
+            ModelFamily::Conv1d => {
+                let n_layers = q.layers.len();
+                if n_layers >= 2 {
+                    for layer in &mut q.layers[0..n_layers - 1] {
+                        quantize_weights_matrix(&mut layer.weights, layer.out_dim, layer.in_dim, mode);
+                        compressed += layer.weights.len();
+                    }
+                }
+            }
+        }
+
+        let protected = total.saturating_sub(compressed);
+        (q, compressed, protected)
+    }
+
+    /// Benchmarks selective precision quantization against a 16-bit BF16 baseline on `data`,
+    /// reporting effective bits-per-weight, compression ratio, accuracy/loss parity, and mean logit cosine.
+    pub fn benchmark_selective_quantization(&self, mode: QuantMode, data: &Dataset) -> QuantReport {
+        let eval_samples = if !data.test.is_empty() {
+            &data.test
+        } else if !data.val.is_empty() {
+            &data.val
+        } else {
+            &data.train
+        };
+
+        let pre = self.evaluate(eval_samples);
+        let (quantized, compressed_params, protected_params) = self.quantize_selective(mode);
+        let total_params = compressed_params + protected_params;
+        let eff_bpw = if total_params == 0 {
+            16.0
+        } else {
+            (compressed_params as f64 * mode.bits_per_weight() + protected_params as f64 * 16.0)
+                / total_params as f64
+        };
+        let compression_x = if eff_bpw > 0.0 { 16.0 / eff_bpw } else { 1.0 };
+        let post = quantized.evaluate(eval_samples);
+
+        let logit_cosine = if eval_samples.is_empty() {
+            1.0
+        } else {
+            let sum_cos: f64 = eval_samples
+                .iter()
+                .map(|s| {
+                    let a = self.predict_logits(&s.features);
+                    let b = quantized.predict_logits(&s.features);
+                    cosine_similarity(&a, &b)
+                })
+                .sum();
+            sum_cos / eval_samples.len() as f64
+        };
+
+        QuantReport {
+            mode,
+            total_params,
+            compressed_params,
+            protected_params,
+            eff_bpw,
+            compression_x,
+            pre_acc: pre.accuracy,
+            post_acc: post.accuracy,
+            pre_loss: pre.loss,
+            post_loss: post.loss,
+            logit_cosine,
+        }
+    }
+
     /// Exports the full trained model (including normalization stats, class names,
     /// MoE/Conv1d frontend, and all layer weights) to standalone JSON.
     pub fn to_json(&self) -> String {
@@ -2121,5 +2394,70 @@ mod tests {
         let q16 = quantize_mantissa_bits(x, 16);
         assert!((q16 - x).abs() <= (q8 - x).abs());
         assert!((q8 - x).abs() <= (q4 - x).abs());
+    }
+
+    #[test]
+    fn selective_moe_quantization_preserves_router_and_high_logit_cosine() {
+        let ds = Dataset::generate(TaskKind::BitLogic, 42);
+        let mut rng = Rng::new(42);
+        let mut moe = NeuralModel::new_seed_for_family(
+            0,
+            ModelFamily::Moe,
+            ds.input_dim,
+            8,
+            ds.num_classes,
+            ds.class_names.clone(),
+            ds.norm_mean.clone(),
+            ds.norm_std.clone(),
+            Activation::Gelu,
+            HyperParams::default(),
+            &mut rng,
+        );
+        moe.train_adam(&ds.train, 45, None);
+
+        let orig_moe = moe.moe.as_ref().expect("moe frontend");
+        let orig_head = moe.layers.last().expect("output head");
+
+        for mode in [
+            QuantMode::Ternary158,
+            QuantMode::Int2Exl3,
+            QuantMode::Int8Block32,
+        ] {
+            let (q_model, compressed, protected) = moe.quantize_selective(mode);
+            assert!(compressed > 0, "expected routed expert weights to be compressed");
+            assert_eq!(compressed + protected, moe.param_count());
+
+            // Router weights, router biases, expert biases, and final output layer MUST be bit-for-bit identical.
+            let q_moe = q_model.moe.as_ref().expect("quantized moe frontend");
+            for (&a, &b) in orig_moe.gate_w.iter().zip(q_moe.gate_w.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "router gate_w altered in {:?}", mode);
+            }
+            for (&a, &b) in orig_moe.gate_b.iter().zip(q_moe.gate_b.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "router gate_b altered in {:?}", mode);
+            }
+            for (orig_eb, q_eb) in orig_moe.expert_b.iter().zip(q_moe.expert_b.iter()) {
+                for (&a, &b) in orig_eb.iter().zip(q_eb.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "expert bias altered in {:?}", mode);
+                }
+            }
+            let q_head = q_model.layers.last().expect("quantized head");
+            for (&a, &b) in orig_head.weights.iter().zip(q_head.weights.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "output head altered in {:?}", mode);
+            }
+
+            let rep = moe.benchmark_selective_quantization(mode, &ds);
+            assert!(rep.eff_bpw > 0.0 && rep.eff_bpw < 16.0, "eff_bpw={}", rep.eff_bpw);
+            assert!(rep.compression_x > 1.0, "compression_x={}", rep.compression_x);
+            assert!(
+                (16.0 / rep.eff_bpw - rep.compression_x).abs() < 1e-9,
+                "compression_x formula mismatch"
+            );
+            assert!(
+                rep.logit_cosine > 0.90,
+                "mode={:?} expected logit_cosine > 0.90, got {}",
+                mode,
+                rep.logit_cosine
+            );
+        }
     }
 }

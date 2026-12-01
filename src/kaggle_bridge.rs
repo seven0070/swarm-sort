@@ -1,4 +1,4 @@
-//! Kaggle GPU Training Bridge & Multi-Round Cloud Feedback Loop (`v0.5`):
+//! Kaggle GPU Training Bridge & Multi-Round Cloud Feedback Loop (`v0.6`):
 //!
 //! Connects Swarm Sort to Kaggle's free/cloud GPU runtimes (`NvidiaTeslaT4` T4 x2,
 //! `TpuV5E8`, or CPU) using the official `kaggle` CLI and `~/.kaggle/access_token`
@@ -11,9 +11,9 @@
 //!      running a real PyTorch CUDA/AMP Odd-Even Parallel Pairwise Swarm Sort engine across
 //!      4 native GPU architectures:
 //!        - `mlp`: Deep Residual Tabular MLP (LayerNorm + SiLU + Dropout)
-//!        - `moe`: Sparse Top-K Mixture-of-Experts with auxiliary load-balancing loss
+//!        - `moe`: Sparse Top-K Mixture-of-Experts + Full-Precision Shared Expert + Selective Routed-Expert Quantization Parity Bench
 //!        - `conv1d`: Multi-Scale 1D-CNN + Squeeze-Excite Residual Blocks
-//!        - `transformer`: Modern Causal Transformer LM (RMSNorm + RoPE + SwiGLU + SDPA + AMP)
+//!        - `transformer`: Modern Causal Transformer LM (RMSNorm + RoPE + SwiGLU + DSpine Layer-Wise Causal Injection + k=4 Speculative Bench)
 //!   3. Local Tier-0 Pre-Flight Safety + `python3 -m py_compile` gate (blocks dangerous calls
 //!      and verifies zero secret strings ever enter the uploaded notebook).
 //!   4. Pushes via `kaggle kernels push`, polls `kaggle kernels status`, captures logs,
@@ -220,6 +220,15 @@ pub struct KaggleRunMetrics {
     pub accepted_mutations: usize,
     pub elapsed_secs: f64,
     pub sample_output: String,
+    // Optional v0.6 Selective Quantization & DSpine Speculative Telemetry
+    pub quant_mode: Option<String>,
+    pub eff_bpw: Option<f64>,
+    pub compression_x: Option<f64>,
+    pub quant_test_metric: Option<f64>,
+    pub quant_logit_cosine: Option<f64>,
+    pub dspine_avg_accepted_len: Option<f64>,
+    pub dspine_exact_parity: Option<bool>,
+    pub dspine_speedup_x: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +263,30 @@ impl Tier0KaggleVerdict {
             out.push_str(&format!("  \"swaps\": {},\n", m.swaps));
             out.push_str(&format!("  \"accepted_mutations\": {},\n", m.accepted_mutations));
             out.push_str(&format!("  \"elapsed_secs\": {:.2},\n", m.elapsed_secs));
+            if let Some(ref qm) = m.quant_mode {
+                out.push_str(&format!("  \"quant_mode\": \"{}\",\n", json_escape(qm)));
+            }
+            if let Some(v) = m.eff_bpw {
+                out.push_str(&format!("  \"eff_bpw\": {:.4},\n", v));
+            }
+            if let Some(v) = m.compression_x {
+                out.push_str(&format!("  \"compression_x\": {:.4},\n", v));
+            }
+            if let Some(v) = m.quant_test_metric {
+                out.push_str(&format!("  \"quant_test_metric\": {:.6},\n", v));
+            }
+            if let Some(v) = m.quant_logit_cosine {
+                out.push_str(&format!("  \"quant_logit_cosine\": {:.6},\n", v));
+            }
+            if let Some(v) = m.dspine_avg_accepted_len {
+                out.push_str(&format!("  \"dspine_avg_accepted_len\": {:.4},\n", v));
+            }
+            if let Some(v) = m.dspine_exact_parity {
+                out.push_str(&format!("  \"dspine_exact_parity\": {},\n", v));
+            }
+            if let Some(v) = m.dspine_speedup_x {
+                out.push_str(&format!("  \"dspine_speedup_x\": {:.4},\n", v));
+            }
         }
         out.push_str("  \"reasons\": [\n");
         for (i, r) in self.reasons.iter().enumerate() {
@@ -612,6 +645,16 @@ pub fn parse_kaggle_metrics_json(raw: &str) -> Result<KaggleRunMetrics, String> 
     let elapsed_secs = extract_json_number_for_key(raw, "elapsed_secs").unwrap_or(0.0);
     let sample_output = extract_json_string_for_key(raw, "sample_output").unwrap_or_default();
 
+    // Optional v0.6 telemetry fields (backward-compatible with v0.5 metrics.json).
+    let quant_mode = extract_json_string_for_key(raw, "quant_mode");
+    let eff_bpw = extract_json_number_for_key(raw, "eff_bpw");
+    let compression_x = extract_json_number_for_key(raw, "compression_x");
+    let quant_test_metric = extract_json_number_for_key(raw, "quant_test_metric");
+    let quant_logit_cosine = extract_json_number_for_key(raw, "quant_logit_cosine");
+    let dspine_avg_accepted_len = extract_json_number_for_key(raw, "dspine_avg_accepted_len");
+    let dspine_exact_parity = extract_json_bool_for_key(raw, "dspine_exact_parity");
+    let dspine_speedup_x = extract_json_number_for_key(raw, "dspine_speedup_x");
+
     Ok(KaggleRunMetrics {
         arch,
         device,
@@ -635,6 +678,14 @@ pub fn parse_kaggle_metrics_json(raw: &str) -> Result<KaggleRunMetrics, String> 
         accepted_mutations,
         elapsed_secs,
         sample_output,
+        quant_mode,
+        eff_bpw,
+        compression_x,
+        quant_test_metric,
+        quant_logit_cosine,
+        dspine_avg_accepted_len,
+        dspine_exact_parity,
+        dspine_speedup_x,
     })
 }
 
@@ -980,6 +1031,14 @@ pub fn plan_kaggle_round_spec(
                 }
             }
         }
+    }
+
+    // Tier-0 hardware-budget guard: prevent LLM architects from sizing a GPU-scale Transformer on CPU.
+    if cfg.accelerator == KaggleAccelerator::Cpu && cfg.arch == KaggleModelArch::TransformerLm {
+        spec.hidden_dim = spec.hidden_dim.min(128);
+        spec.depth = spec.depth.min(3);
+        spec.batch_size = spec.batch_size.min(16);
+        spec.ctx_len = spec.ctx_len.min(64);
     }
 
     // Guarantee Transformer head divisibility.
@@ -1410,11 +1469,13 @@ fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
 
 const KAGGLE_TRAIN_TEMPLATE: &str = r###"#!/usr/bin/env python3
 """
-Swarm Sort v0.5 — PyTorch GPU Odd-Even Parallel Pairwise Model Builder
-Runs on Kaggle GPU (T4 x2), TPU, or CPU with strict held-out Train/Val/Test evaluation
-and exports:
+Swarm Sort v0.6 — PyTorch GPU Odd-Even Parallel Pairwise Model Builder
+Runs on Kaggle GPU (T4 x2), TPU, or CPU with strict held-out Train/Val/Test evaluation,
+Shared-Expert Sparse MoE Selective Routed-Expert Quantization Parity Bench (Int2/Ternary/Int8),
+and DSpine Layer-Wise Causal Injection + k=4 Parallel Speculative Verification Benchmark.
+Exports:
   - best_model.pt   (trained PyTorch weights + architecture metadata + scaler/vocab)
-  - metrics.json    (verified baseline vs. Swarm Sort test comparison & hardware telemetry)
+  - metrics.json    (verified baseline vs. Swarm Sort test comparison, quant & DSpine telemetry)
   - lineage.json    (pass-by-pass Odd-Even Swarm Sort mutation & swap history)
   - infer.py        (standalone runnable inference / text-generation script)
 """
@@ -1859,6 +1920,13 @@ class SparseMoELayer(nn.Module):
         self.top_k = min(top_k, num_experts)
         self.norm = nn.LayerNorm(dim)
         self.router = nn.Linear(dim, num_experts)
+        # Dedicated full-precision Shared Expert (always active alongside sparse routed experts)
+        self.shared_expert = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim),
+        )
         self.experts = nn.ModuleList([
             nn.Sequential(
                 nn.Linear(dim, dim * 2),
@@ -1869,6 +1937,8 @@ class SparseMoELayer(nn.Module):
             for _ in range(num_experts)
         ])
         if zero_init:
+            nn.init.zeros_(self.shared_expert[-1].weight)
+            nn.init.zeros_(self.shared_expert[-1].bias)
             for exp in self.experts:
                 nn.init.zeros_(exp[-1].weight)
                 nn.init.zeros_(exp[-1].bias)
@@ -1880,7 +1950,7 @@ class SparseMoELayer(nn.Module):
         topk_vals, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
         topk_vals = topk_vals / (topk_vals.sum(dim=-1, keepdim=True) + 1e-8)
 
-        out = torch.zeros_like(h)
+        out = self.shared_expert(h)
         for e_idx, expert in enumerate(self.experts):
             mask = (topk_idx == e_idx)
             if mask.any():
@@ -2034,19 +2104,48 @@ class ModernCausalTransformerLM(nn.Module):
         super().__init__()
         self.cfg = {
             "vocab_size": vocab_size, "d_model": d_model, "n_heads": n_heads,
-            "depth": depth, "ctx_len": ctx_len, "dropout": dropout,
+            "depth": depth, "ctx_len": ctx_len, "dropout": dropout, "dspine": True,
         }
         self.tok_emb = nn.Embedding(vocab_size, d_model)
         self.blocks = nn.ModuleList([ModernTransformerBlock(d_model, n_heads, dropout) for _ in range(depth)])
+        # DSpine Layer-Wise Gated Adjacent Causal Injection (predecessor t-1 -> successor t)
+        self.dspine_proj = nn.ModuleList([self._make_dspine_proj(d_model) for _ in range(depth)])
+        self.dspine_gate = nn.ParameterList([nn.Parameter(torch.zeros(1, 1, d_model)) for _ in range(depth)])
         self.norm_f = RMSNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
 
-    def forward(self, idx):
+    @staticmethod
+    def _make_dspine_proj(d_model: int) -> nn.Linear:
+        proj = nn.Linear(d_model, d_model, bias=False)
+        nn.init.normal_(proj.weight, mean=0.0, std=0.02)
+        return proj
+
+    def add_block(self, dropout: float, device):
+        d_model = self.cfg["d_model"]
+        n_heads = self.cfg["n_heads"]
+        self.blocks.append(ModernTransformerBlock(d_model, n_heads, dropout, zero_init=True).to(device))
+        self.dspine_proj.append(self._make_dspine_proj(d_model).to(device))
+        self.dspine_gate.append(nn.Parameter(torch.zeros(1, 1, d_model, device=device)))
+        self.cfg["depth"] += 1
+
+    def forward(self, idx, return_layer_states: bool = False, early_exit_layers=None):
         x = self.tok_emb(idx)
-        for blk in self.blocks:
-            x = blk(x)
-        return self.lm_head(self.norm_f(x))
+        layer_states = []
+        max_l = len(self.blocks) if early_exit_layers is None else max(1, min(int(early_exit_layers), len(self.blocks)))
+        for l_idx in range(max_l):
+            prev_h = torch.zeros_like(x)
+            if x.size(1) > 1:
+                prev_h[:, 1:, :] = x[:, :-1, :]
+            gate = torch.tanh(self.dspine_gate[l_idx]).to(x.dtype)
+            x = x + gate * self.dspine_proj[l_idx](prev_h)
+            x = self.blocks[l_idx](x)
+            if return_layer_states:
+                layer_states.append(x)
+        logits = self.lm_head(self.norm_f(x))
+        if return_layer_states:
+            return logits, layer_states
+        return logits
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens=96, temperature=0.75, top_k=12):
@@ -2347,7 +2446,122 @@ def run_tabular_swarm_sort(device, use_cuda: bool, t0: float):
         "elapsed_secs": round(time.time() - t0, 2),
         "sample_output": sample_output,
     }
+    if arch == "moe":
+        q_res = benchmark_selective_quant_moe(champ["model"], data, device)
+        metrics.update(q_res)
     return out_dir, metrics, lineage
+
+
+@torch.no_grad()
+def _quantize_ternary158(t: torch.Tensor) -> torch.Tensor:
+    gamma = t.abs().mean(dim=-1, keepdim=True)
+    safe_g = gamma.clamp_min(1e-12)
+    q = torch.clamp(torch.round(t / safe_g), -1.0, 1.0) * gamma
+    return torch.where(gamma > 1e-12, q, torch.zeros_like(t))
+
+
+@torch.no_grad()
+def _quantize_int2_block32(t: torch.Tensor) -> torch.Tensor:
+    flat = t.reshape(-1)
+    n = flat.numel()
+    pad = (32 - (n % 32)) % 32
+    if pad > 0:
+        flat = F.pad(flat, (0, pad))
+    blks = flat.view(-1, 32)
+    max_abs = blks.abs().amax(dim=-1, keepdim=True)
+    rms = blks.pow(2).mean(dim=-1, keepdim=True).sqrt()
+    scale = torch.maximum(rms, max_abs * 0.5).clamp_min(1e-12)
+    codes = torch.zeros_like(blks)
+    for _ in range(3):
+        norm = blks / scale
+        codes = torch.where(
+            norm <= -1.0,
+            torch.full_like(blks, -1.5),
+            torch.where(
+                norm < 0.0,
+                torch.full_like(blks, -0.5),
+                torch.where(norm < 1.0, torch.full_like(blks, 0.5), torch.full_like(blks, 1.5)),
+            ),
+        )
+        num = (blks * codes).sum(dim=-1, keepdim=True)
+        den = (codes * codes).sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        scale = (num / den).abs().clamp_min(1e-12)
+    out = torch.where(max_abs > 1e-12, codes * scale, torch.zeros_like(blks))
+    return out.reshape(-1)[:n].view_as(t)
+
+
+@torch.no_grad()
+def _quantize_int8_block32(t: torch.Tensor) -> torch.Tensor:
+    flat = t.reshape(-1)
+    n = flat.numel()
+    pad = (32 - (n % 32)) % 32
+    if pad > 0:
+        flat = F.pad(flat, (0, pad))
+    blks = flat.view(-1, 32)
+    max_abs = blks.abs().amax(dim=-1, keepdim=True)
+    scale = (max_abs / 127.0).clamp_min(1e-12)
+    q = torch.clamp(torch.round(blks / scale), -127.0, 127.0) * scale
+    out = torch.where(max_abs > 1e-12, q, torch.zeros_like(blks))
+    return out.reshape(-1)[:n].view_as(t)
+
+
+@torch.no_grad()
+def benchmark_selective_quant_moe(model: nn.Module, data, device):
+    """Selective Routed-Expert Quantization Parity Bench (Kimi-K3.1-Pro kda-all style):
+    Quantizes ONLY routed expert Linear weights (.experts.*.weight), keeping router,
+    shared_expert, stem, norms, head, and all biases at 100% FP32/BF16."""
+    model.eval()
+    X_te = data["X_te"].to(device)
+    y_te = data["y_te"].to(device)
+    orig_logits, _ = model(X_te)
+
+    modes = [
+        ("int2", 2.5, _quantize_int2_block32),
+        ("ternary158", 1.585, _quantize_ternary158),
+        ("int8_block32", 8.5, _quantize_int8_block32),
+    ]
+    bench = {}
+    for mode_name, bpw, qfn in modes:
+        qm = copy.deepcopy(model).to(device)
+        qm.eval()
+        compressed = 0
+        protected = 0
+        for name, param in qm.named_parameters():
+            if (".experts." in name) and name.endswith(".weight") and (param.ndim >= 2):
+                param.data.copy_(qfn(param.data))
+                compressed += param.numel()
+            else:
+                protected += param.numel()
+        total = max(1, compressed + protected)
+        eff_bpw = (compressed * bpw + protected * 16.0) / total
+        compression_x = 16.0 / max(eff_bpw, 1e-6)
+        q_logits, _ = qm(X_te)
+        q_acc = (q_logits.argmax(dim=-1) == y_te).float().mean().item()
+        logit_cos = F.cosine_similarity(orig_logits.float(), q_logits.float(), dim=-1).mean().item()
+        bench[mode_name] = {
+            "eff_bpw": round(eff_bpw, 4),
+            "compression_x": round(compression_x, 4),
+            "quant_test_metric": round(q_acc, 6),
+            "quant_logit_cosine": round(logit_cos, 6),
+            "compressed_params": int(compressed),
+            "protected_params": int(protected),
+        }
+
+    primary = "int2" if bench["int2"]["quant_logit_cosine"] >= 0.90 else "int8_block32"
+    p = bench[primary]
+    print(
+        f"[swarm-gpu-quant] Selective Routed-Expert Bench: primary={primary} "
+        f"eff_bpw={p['eff_bpw']:.2f} ({p['compression_x']:.2f}x) "
+        f"test_acc={p['quant_test_metric']:.4f} logit_cos={p['quant_logit_cosine']:.4f}"
+    )
+    return {
+        "quant_mode": primary,
+        "eff_bpw": p["eff_bpw"],
+        "compression_x": p["compression_x"],
+        "quant_test_metric": p["quant_test_metric"],
+        "quant_logit_cosine": p["quant_logit_cosine"],
+        "quant_bench": bench,
+    }
 
 
 # ============================================================================
@@ -2385,8 +2599,15 @@ def train_lm_steps(model: nn.Module, train_tensor: torch.Tensor, steps: int, lr:
         xb, yb = sample_lm_batch(train_tensor, CFG["batch_size"], ctx_len, device)
         opt.zero_grad(set_to_none=True)
         with amp_ctx(use_cuda):
-            logits = model(xb)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), yb.view(-1))
+            logits, layer_states = model(xb, return_layer_states=True)
+            main_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), yb.view(-1))
+            # DSpine layer-wise output-embedding auxiliary supervision: 0.08 * sum_l CE(lm_head(norm_f(h_l)), targets)
+            aux_loss = logits.new_tensor(0.0)
+            if len(layer_states) > 1:
+                for h_l in layer_states[:-1]:
+                    aux_logits = model.lm_head(model.norm_f(h_l))
+                    aux_loss = aux_loss + F.cross_entropy(aux_logits.view(-1, aux_logits.size(-1)), yb.view(-1))
+            loss = main_loss + 0.08 * aux_loss
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -2398,6 +2619,113 @@ def train_lm_steps(model: nn.Module, train_tensor: torch.Tensor, steps: int, lr:
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
         sched.step()
+
+
+@torch.no_grad()
+def benchmark_dspine_speculative(model: ModernCausalTransformerLM, corpus, ctx: int, device, draft_k: int = 4):
+    """Post-training DSpine k=4 Parallel Speculative Verification Benchmark."""
+    model.eval()
+    prompt_len = min(16, max(4, ctx // 4))
+    max_new = min(48, max(16, ctx - prompt_len))
+    prompt_ids = corpus["test"][:prompt_len].unsqueeze(0).to(device)
+    draft_layers = max(1, len(model.blocks) // 2)
+
+    def run_standard(p_ids, n_tok):
+        idx = p_ids.clone()
+        for _ in range(n_tok):
+            logits = model(idx[:, -ctx:])
+            nxt = logits[:, -1:, :].argmax(dim=-1)
+            idx = torch.cat([idx, nxt], dim=1)
+        return idx
+
+    def run_speculative(p_ids, n_tok):
+        idx = p_ids.clone()
+        generated = 0
+        draft_steps = 0
+        while generated < n_tok:
+            draft_steps += 1
+            remaining = n_tok - generated
+            cur_len = idx.size(1)
+            if cur_len < ctx:
+                eff_k = min(draft_k, remaining, ctx - cur_len)
+                draft_idx = idx
+                drafted = []
+                for _ in range(eff_k):
+                    d_logits = model(draft_idx, early_exit_layers=draft_layers)
+                    d_tok = d_logits[:, -1:, :].argmax(dim=-1)
+                    drafted.append(d_tok)
+                    draft_idx = torch.cat([draft_idx, d_tok], dim=1)
+
+                # Single parallel target verification pass over [prefix + k draft tokens]
+                tgt_logits = model(draft_idx)
+                base_pos = cur_len - 1
+                all_ok = True
+                for j, d_tok in enumerate(drafted):
+                    t_tok = tgt_logits[:, base_pos + j:base_pos + j + 1, :].argmax(dim=-1)
+                    idx = torch.cat([idx, t_tok], dim=1)
+                    generated += 1
+                    if not torch.equal(t_tok, d_tok) or generated >= n_tok:
+                        all_ok = False
+                        break
+                if all_ok and generated < n_tok:
+                    bonus = tgt_logits[:, base_pos + eff_k:base_pos + eff_k + 1, :].argmax(dim=-1)
+                    idx = torch.cat([idx, bonus], dim=1)
+                    generated += 1
+            else:
+                eff_k = min(draft_k, remaining)
+                draft_idx = idx
+                drafted = []
+                for _ in range(eff_k):
+                    d_logits = model(draft_idx[:, -ctx:], early_exit_layers=draft_layers)
+                    d_tok = d_logits[:, -1:, :].argmax(dim=-1)
+                    drafted.append(d_tok)
+                    draft_idx = torch.cat([draft_idx, d_tok], dim=1)
+                all_ok = True
+                for d_tok in drafted:
+                    t_logits = model(idx[:, -ctx:])
+                    t_tok = t_logits[:, -1:, :].argmax(dim=-1)
+                    idx = torch.cat([idx, t_tok], dim=1)
+                    generated += 1
+                    if not torch.equal(t_tok, d_tok) or generated >= n_tok:
+                        all_ok = False
+                        break
+                if all_ok and generated < n_tok:
+                    t_logits = model(idx[:, -ctx:])
+                    bonus = t_logits[:, -1:, :].argmax(dim=-1)
+                    idx = torch.cat([idx, bonus], dim=1)
+                    generated += 1
+        return idx, generated, draft_steps
+
+    # Warmup
+    _ = run_standard(prompt_ids, min(4, max_new))
+    _ = run_speculative(prompt_ids, min(4, max_new))
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    t0 = time.perf_counter()
+    std_ids = run_standard(prompt_ids, max_new)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t_std = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    spec_ids, gen_cnt, d_steps = run_speculative(prompt_ids, max_new)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t_spec = time.perf_counter() - t1
+
+    exact_parity = bool(torch.equal(std_ids, spec_ids))
+    avg_acc_len = float(gen_cnt) / max(1, d_steps)
+    speedup_x = t_std / max(t_spec, 1e-6)
+    print(
+        f"[swarm-gpu-dspine] k={draft_k} Speculative Bench: avg_accepted_len={avg_acc_len:.2f} "
+        f"parity={exact_parity} speedup={speedup_x:.2f}x (std={t_std*1000:.1f}ms vs spec={t_spec*1000:.1f}ms)"
+    )
+    return {
+        "dspine_avg_accepted_len": round(avg_acc_len, 4),
+        "dspine_exact_parity": exact_parity,
+        "dspine_speedup_x": round(speedup_x, 4),
+    }
 
 
 def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
@@ -2444,8 +2772,7 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
             cand = copy.deepcopy(slots[weaker]["model"]).to(device)
             c_lr, c_wd, c_drop = slots[weaker]["lr"], slots[weaker]["wd"], slots[weaker]["dropout"]
             if chosen == "grow_depth" and cand.cfg["depth"] < 8:
-                cand.blocks.append(ModernTransformerBlock(cand.cfg["d_model"], cand.cfg["n_heads"], c_drop, zero_init=True).to(device))
-                cand.cfg["depth"] += 1
+                cand.add_block(c_drop, device)
             elif chosen == "tune_lr":
                 c_lr = max(1e-4, min(3e-3, c_lr * random.choice([0.65, 1.3])))
             elif chosen == "dropout_reg":
@@ -2506,6 +2833,8 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
     }
     torch.save(ckpt, out_dir / "best_model.pt")
 
+    dspine_bench = benchmark_dspine_speculative(champ["model"], corpus, ctx, device, draft_k=4)
+
     metrics = {
         "arch": "transformer",
         "device": str(device),
@@ -2529,6 +2858,9 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
         "accepted_mutations": accepted,
         "elapsed_secs": round(time.time() - t0, 2),
         "sample_output": sample_output,
+        "dspine_avg_accepted_len": dspine_bench["dspine_avg_accepted_len"],
+        "dspine_exact_parity": dspine_bench["dspine_exact_parity"],
+        "dspine_speedup_x": dspine_bench["dspine_speedup_x"],
     }
     return out_dir, metrics, lineage
 
@@ -2715,7 +3047,79 @@ mod tests {
         assert!(verdict.passed);
         assert!(verdict.beat_baseline);
         assert_eq!(verdict.checkpoint_bytes, 2048);
-        assert_eq!(verdict.metrics.as_ref().unwrap().gpu_name, "Tesla T4");
+        let m = verdict.metrics.as_ref().unwrap();
+        assert_eq!(m.gpu_name, "Tesla T4");
+        // Backward compatibility with v0.5 metrics.json (optional v0.6 fields default to None).
+        assert!(m.eff_bpw.is_none());
+        assert!(m.dspine_avg_accepted_len.is_none());
+    }
+
+    #[test]
+    fn v06_kaggle_metrics_parser_extracts_quant_and_dspine_telemetry() {
+        let moe_json = r#"{
+            "arch": "moe",
+            "device": "cuda",
+            "gpu_name": "Tesla T4",
+            "gpu_count": 2,
+            "dataset_source": "kaggle:heart",
+            "metric_name": "accuracy",
+            "higher_is_better": true,
+            "train_samples": 200,
+            "val_samples": 50,
+            "test_samples": 50,
+            "param_count": 180000,
+            "baseline_val_metric": 0.80,
+            "swarm_val_metric": 0.88,
+            "baseline_test_metric": 0.82,
+            "swarm_test_metric": 0.88,
+            "baseline_test_loss": 0.44,
+            "swarm_test_loss": 0.31,
+            "quant_mode": "int2",
+            "eff_bpw": 5.42,
+            "compression_x": 2.952,
+            "quant_test_metric": 0.88,
+            "quant_logit_cosine": 0.986
+        }"#;
+        let m_moe = parse_kaggle_metrics_json(moe_json).expect("parse v0.6 moe metrics");
+        assert_eq!(m_moe.quant_mode.as_deref(), Some("int2"));
+        assert!((m_moe.eff_bpw.unwrap() - 5.42).abs() < 1e-6);
+        assert!((m_moe.compression_x.unwrap() - 2.952).abs() < 1e-6);
+        assert!((m_moe.quant_test_metric.unwrap() - 0.88).abs() < 1e-6);
+        assert!((m_moe.quant_logit_cosine.unwrap() - 0.986).abs() < 1e-6);
+
+        let lm_json = r#"{
+            "arch": "transformer",
+            "device": "cuda",
+            "gpu_name": "Tesla T4",
+            "gpu_count": 2,
+            "dataset_source": "hf:roneneldan/TinyStories",
+            "metric_name": "perplexity",
+            "higher_is_better": false,
+            "train_samples": 10000,
+            "val_samples": 2000,
+            "test_samples": 2000,
+            "param_count": 2400000,
+            "baseline_val_metric": 6.5,
+            "swarm_val_metric": 5.2,
+            "baseline_test_metric": 6.6,
+            "swarm_test_metric": 5.1,
+            "baseline_test_loss": 1.88,
+            "swarm_test_loss": 1.63,
+            "dspine_avg_accepted_len": 2.85,
+            "dspine_exact_parity": true,
+            "dspine_speedup_x": 1.62
+        }"#;
+        let m_lm = parse_kaggle_metrics_json(lm_json).expect("parse v0.6 lm metrics");
+        assert!((m_lm.dspine_avg_accepted_len.unwrap() - 2.85).abs() < 1e-6);
+        assert_eq!(m_lm.dspine_exact_parity, Some(true));
+        assert!((m_lm.dspine_speedup_x.unwrap() - 1.62).abs() < 1e-6);
+
+        // Verify v0.6 template upgrades are present in rendered script.
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("self.shared_expert"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("benchmark_selective_quant_moe"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("self.dspine_proj"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("self.dspine_gate"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("benchmark_dspine_speculative"));
     }
 
     #[test]
