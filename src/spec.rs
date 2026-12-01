@@ -83,6 +83,7 @@ pub enum ResolvedPlan {
     BtcPowModel {
         family: ModelFamily,
     },
+    BtcEvolveOrganism,
 }
 
 /// Returns `true` when text (a request, slug, dataset ID, or file path) targets
@@ -172,6 +173,23 @@ pub fn plan_blueprint(
     // Hard Tier-0 Safety Guard: Bitcoin PoW / SHA-256 nonce exploration is ALWAYS local-only
     // and NEVER routed to Kaggle GPUs regardless of backend hints or prompt phrasing.
     if is_btc_pow_request(request) {
+        let wants_evolve = low.contains("gromo")
+            || low.contains("neat")
+            || low.contains("avalanche")
+            || low.contains("shinka")
+            || low.contains("self-evolving")
+            || low.contains("self evolving")
+            || low.contains("neuroevolution")
+            || low.contains("continual learning")
+            || low.contains("organism");
+        if wants_evolve {
+            return ModelBlueprint {
+                request: request.to_string(),
+                plan: ResolvedPlan::BtcEvolveOrganism,
+                planned_by: "local-tcb-guard".to_string(),
+                rationale: "Local-only v0.9 Self-Evolving Bitcoin PoW AI Organism (GroMo + NEAT + Avalanche EWC/Replay + ShinkaEvolve; never routed to Kaggle)".to_string(),
+            };
+        }
         let family = match arch_hint {
             RequestedArch::Mlp => ModelFamily::Mlp,
             RequestedArch::Conv1d => ModelFamily::Conv1d,
@@ -521,6 +539,28 @@ mod tests {
                 family: ModelFamily::Mlp
             }
         ));
+
+        // Self-evolving Bitcoin organism requests (GroMo/NEAT/Avalanche/Shinka) MUST route strictly locally to BtcEvolveOrganism.
+        for evo_req in [
+            "build a self-evolving bitcoin PoW organism with GroMo, NEAT, Avalanche and ShinkaEvolve",
+            "train a GroMo + NEAT bitcoin miner on kaggle t4 gpu",
+            "use shinka and avalanche continual learning on bitcoin sha-256 nonces",
+        ] {
+            let evo_bp = plan_blueprint(
+                evo_req,
+                None,
+                BuildBackend::Kaggle,
+                RequestedArch::Auto,
+                None,
+                None,
+                &pool,
+            );
+            assert!(
+                matches!(evo_bp.plan, ResolvedPlan::BtcEvolveOrganism),
+                "expected local BtcEvolveOrganism for '{evo_req}', got {:?}",
+                evo_bp.plan
+            );
+        }
 
         // Verify all bypass phrases caught by Tier-0 audit are strictly blocked from Kaggle.
         for blocked in [
