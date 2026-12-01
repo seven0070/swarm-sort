@@ -1,4 +1,4 @@
-//! Kaggle GPU Training Bridge & Multi-Round Cloud Feedback Loop (`v0.6`):
+//! Kaggle GPU Training Bridge & Multi-Round Cloud Feedback Loop (`v0.7`):
 //!
 //! Connects Swarm Sort to Kaggle's free/cloud GPU runtimes (`NvidiaTeslaT4` T4 x2,
 //! `TpuV5E8`, or CPU) using the official `kaggle` CLI and `~/.kaggle/access_token`
@@ -9,11 +9,12 @@
 //!      from the user's `--request`, live `ResearchDossier`, and previous round's metrics.
 //!   2. Generates a private Kaggle script bundle (`kernel-metadata.json` + `train_swarm_gpu.py`)
 //!      running a real PyTorch CUDA/AMP Odd-Even Parallel Pairwise Swarm Sort engine across
-//!      4 native GPU architectures:
+//!      5 native GPU architectures:
 //!        - `mlp`: Deep Residual Tabular MLP (LayerNorm + SiLU + Dropout)
 //!        - `moe`: Sparse Top-K Mixture-of-Experts + Full-Precision Shared Expert + Selective Routed-Expert Quantization Parity Bench
 //!        - `conv1d`: Multi-Scale 1D-CNN + Squeeze-Excite Residual Blocks
 //!        - `transformer`: Modern Causal Transformer LM (RMSNorm + RoPE + SwiGLU + DSpine Layer-Wise Causal Injection + k=4 Speculative Bench)
+//!        - `platonic`: Weight-Tied Platonic Looped Reasoning LM (1 shared block x K loops + loop_emb/loop_gates + DSpine + Linear CKA/Mutual k-NN + Entropy/Uncertainty Fetch Rate)
 //!   3. Local Tier-0 Pre-Flight Safety + `python3 -m py_compile` gate (blocks dangerous calls
 //!      and verifies zero secret strings ever enter the uploaded notebook).
 //!   4. Pushes via `kaggle kernels push`, polls `kaggle kernels status`, captures logs,
@@ -85,6 +86,7 @@ pub enum KaggleModelArch {
     Moe,
     Conv1d,
     TransformerLm,
+    PlatonicCore,
 }
 
 impl KaggleModelArch {
@@ -94,8 +96,9 @@ impl KaggleModelArch {
             "moe" | "experts" | "mixture" => Ok(Self::Moe),
             "conv" | "conv1d" | "cnn" => Ok(Self::Conv1d),
             "transformer" | "lm" | "llm" | "gpt" | "text" => Ok(Self::TransformerLm),
+            "platonic" | "looped" | "reasoning" | "platonic-core" => Ok(Self::PlatonicCore),
             other => Err(format!(
-                "unknown Kaggle architecture '{other}' (expected mlp, moe, conv1d, or transformer)"
+                "unknown Kaggle architecture '{other}' (expected mlp, moe, conv1d, transformer, or platonic)"
             )),
         }
     }
@@ -106,11 +109,12 @@ impl KaggleModelArch {
             Self::Moe => "moe",
             Self::Conv1d => "conv1d",
             Self::TransformerLm => "transformer",
+            Self::PlatonicCore => "platonic",
         }
     }
 
     pub fn is_lm(self) -> bool {
-        matches!(self, Self::TransformerLm)
+        matches!(self, Self::TransformerLm | Self::PlatonicCore)
     }
 }
 
@@ -229,6 +233,13 @@ pub struct KaggleRunMetrics {
     pub dspine_avg_accepted_len: Option<f64>,
     pub dspine_exact_parity: Option<bool>,
     pub dspine_speedup_x: Option<f64>,
+    // Optional v0.7 Platonic Representation Alignment & Looped Reasoning Core Telemetry
+    pub platonic_cka: Option<f64>,
+    pub platonic_mutual_knn: Option<f64>,
+    pub loop_depth: Option<usize>,
+    pub param_compression_vs_baseline: Option<f64>,
+    pub mean_entropy: Option<f64>,
+    pub uncertainty_fetch_rate: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +297,24 @@ impl Tier0KaggleVerdict {
             }
             if let Some(v) = m.dspine_speedup_x {
                 out.push_str(&format!("  \"dspine_speedup_x\": {:.4},\n", v));
+            }
+            if let Some(v) = m.platonic_cka {
+                out.push_str(&format!("  \"platonic_cka\": {:.6},\n", v));
+            }
+            if let Some(v) = m.platonic_mutual_knn {
+                out.push_str(&format!("  \"platonic_mutual_knn\": {:.6},\n", v));
+            }
+            if let Some(v) = m.loop_depth {
+                out.push_str(&format!("  \"loop_depth\": {},\n", v));
+            }
+            if let Some(v) = m.param_compression_vs_baseline {
+                out.push_str(&format!("  \"param_compression_vs_baseline\": {:.4},\n", v));
+            }
+            if let Some(v) = m.mean_entropy {
+                out.push_str(&format!("  \"mean_entropy\": {:.6},\n", v));
+            }
+            if let Some(v) = m.uncertainty_fetch_rate {
+                out.push_str(&format!("  \"uncertainty_fetch_rate\": {:.6},\n", v));
             }
         }
         out.push_str("  \"reasons\": [\n");
@@ -655,6 +684,16 @@ pub fn parse_kaggle_metrics_json(raw: &str) -> Result<KaggleRunMetrics, String> 
     let dspine_exact_parity = extract_json_bool_for_key(raw, "dspine_exact_parity");
     let dspine_speedup_x = extract_json_number_for_key(raw, "dspine_speedup_x");
 
+    // Optional v0.7 Platonic alignment & looped reasoning telemetry (backward-compatible).
+    let platonic_cka = extract_json_number_for_key(raw, "platonic_cka");
+    let platonic_mutual_knn = extract_json_number_for_key(raw, "platonic_mutual_knn");
+    let loop_depth =
+        extract_json_number_for_key(raw, "loop_depth").map(|v| v.max(0.0).round() as usize);
+    let param_compression_vs_baseline =
+        extract_json_number_for_key(raw, "param_compression_vs_baseline");
+    let mean_entropy = extract_json_number_for_key(raw, "mean_entropy");
+    let uncertainty_fetch_rate = extract_json_number_for_key(raw, "uncertainty_fetch_rate");
+
     Ok(KaggleRunMetrics {
         arch,
         device,
@@ -686,6 +725,12 @@ pub fn parse_kaggle_metrics_json(raw: &str) -> Result<KaggleRunMetrics, String> 
         dspine_avg_accepted_len,
         dspine_exact_parity,
         dspine_speedup_x,
+        platonic_cka,
+        platonic_mutual_knn,
+        loop_depth,
+        param_compression_vs_baseline,
+        mean_entropy,
+        uncertainty_fetch_rate,
     })
 }
 
@@ -913,6 +958,23 @@ pub fn plan_kaggle_round_spec(
             planned_by: "local-tcb".to_string(),
             rationale: "Tier-0 default RoPE+RMSNorm+SwiGLU Causal Transformer LM on CUDA AMP".to_string(),
         },
+        KaggleModelArch::PlatonicCore => KaggleRoundSpec {
+            round,
+            hidden_dim: 256,
+            depth: 4,
+            n_heads: 8,
+            num_experts: 4,
+            top_k: 2,
+            dropout: 0.10,
+            lr: 1.2e-3,
+            weight_decay: 1e-2,
+            batch_size: 32,
+            ctx_len: 128,
+            epochs_per_step: cfg.epochs_per_step.unwrap_or(80),
+            focus_mutation: "grow_depth".to_string(),
+            planned_by: "local-tcb".to_string(),
+            rationale: "Tier-0 default Weight-Tied Platonic Looped Reasoning LM (RoPE+SwiGLU+DSpine+CKA) on CUDA AMP".to_string(),
+        },
     };
 
     // Deterministic Round k+1 Cloud Feedback adjustment before optional LLM review.
@@ -1033,8 +1095,10 @@ pub fn plan_kaggle_round_spec(
         }
     }
 
-    // Tier-0 hardware-budget guard: prevent LLM architects from sizing a GPU-scale Transformer on CPU.
-    if cfg.accelerator == KaggleAccelerator::Cpu && cfg.arch == KaggleModelArch::TransformerLm {
+    // Tier-0 hardware-budget guard: prevent LLM architects from sizing a GPU-scale Transformer / PlatonicCore on CPU.
+    if cfg.accelerator == KaggleAccelerator::Cpu
+        && matches!(cfg.arch, KaggleModelArch::TransformerLm | KaggleModelArch::PlatonicCore)
+    {
         spec.hidden_dim = spec.hidden_dim.min(128);
         spec.depth = spec.depth.min(3);
         spec.batch_size = spec.batch_size.min(16);
@@ -1469,13 +1533,14 @@ fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
 
 const KAGGLE_TRAIN_TEMPLATE: &str = r###"#!/usr/bin/env python3
 """
-Swarm Sort v0.6 — PyTorch GPU Odd-Even Parallel Pairwise Model Builder
+Swarm Sort v0.7 — PyTorch GPU Odd-Even Parallel Pairwise Model Builder
 Runs on Kaggle GPU (T4 x2), TPU, or CPU with strict held-out Train/Val/Test evaluation,
 Shared-Expert Sparse MoE Selective Routed-Expert Quantization Parity Bench (Int2/Ternary/Int8),
-and DSpine Layer-Wise Causal Injection + k=4 Parallel Speculative Verification Benchmark.
+DSpine Layer-Wise Causal Injection + k=4 Parallel Speculative Verification Benchmark,
+and Weight-Tied Platonic Looped Reasoning LM (Linear CKA, Mutual k-NN & Entropy-Gated Fetch Rate).
 Exports:
   - best_model.pt   (trained PyTorch weights + architecture metadata + scaler/vocab)
-  - metrics.json    (verified baseline vs. Swarm Sort test comparison, quant & DSpine telemetry)
+  - metrics.json    (verified baseline vs. Swarm Sort test comparison, quant, DSpine & Platonic telemetry)
   - lineage.json    (pass-by-pass Odd-Even Swarm Sort mutation & swap history)
   - infer.py        (standalone runnable inference / text-generation script)
 """
@@ -2129,7 +2194,7 @@ class ModernCausalTransformerLM(nn.Module):
         self.dspine_gate.append(nn.Parameter(torch.zeros(1, 1, d_model, device=device)))
         self.cfg["depth"] += 1
 
-    def forward(self, idx, return_layer_states: bool = False, early_exit_layers=None):
+    def forward(self, idx, return_layer_states: bool = False, early_exit_layers=None, return_hidden: bool = False):
         x = self.tok_emb(idx)
         layer_states = []
         max_l = len(self.blocks) if early_exit_layers is None else max(1, min(int(early_exit_layers), len(self.blocks)))
@@ -2142,7 +2207,92 @@ class ModernCausalTransformerLM(nn.Module):
             x = self.blocks[l_idx](x)
             if return_layer_states:
                 layer_states.append(x)
-        logits = self.lm_head(self.norm_f(x))
+        h_final = self.norm_f(x)
+        logits = self.lm_head(h_final)
+        if return_hidden and return_layer_states:
+            return logits, layer_states, h_final
+        if return_hidden:
+            return logits, h_final
+        if return_layer_states:
+            return logits, layer_states
+        return logits
+
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens=96, temperature=0.75, top_k=12):
+        self.eval()
+        ctx = self.cfg["ctx_len"]
+        for _ in range(max_new_tokens):
+            idx_cond = idx[:, -ctx:]
+            logits = self(idx_cond)[:, -1, :] / max(temperature, 1e-4)
+            if top_k > 0:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = -float("inf")
+            probs = F.softmax(logits, dim=-1)
+            nxt = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat([idx, nxt], dim=1)
+        return idx
+
+
+class PlatonicLoopedReasoningLM(nn.Module):
+    """Weight-tied Looped Modern Transformer (v0.7 Platonic Reasoning Core):
+    Executes ONE shared ModernTransformerBlock for `num_loops = max(3, depth)` iterations
+    with learned per-loop step embeddings (`loop_emb`), zero-initialized per-loop residual
+    gates (`loop_gates`), and DSpine layer-wise gated adjacent causal injection.
+    Achieves ~3x-4x parameter compression vs. unrolled ModernCausalTransformerLM."""
+    def __init__(self, vocab_size: int, d_model: int, n_heads: int, depth: int, ctx_len: int, dropout: float):
+        super().__init__()
+        self.num_loops = max(3, int(depth))
+        self.cfg = {
+            "vocab_size": vocab_size, "d_model": d_model, "n_heads": n_heads,
+            "depth": self.num_loops, "num_loops": self.num_loops,
+            "ctx_len": ctx_len, "dropout": dropout, "dspine": True, "weight_tied": True,
+        }
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.shared_block = ModernTransformerBlock(d_model, n_heads, dropout)
+        self.loop_emb = nn.ParameterList([nn.Parameter(torch.randn(1, 1, d_model) * 0.02) for _ in range(self.num_loops)])
+        init_gate = 1.0 / max(1, self.num_loops)
+        self.loop_gates = nn.ParameterList([nn.Parameter(torch.full((1, 1, d_model), init_gate)) for _ in range(self.num_loops)])
+        # Weight-tied DSpine adjacent causal projection + per-loop zero-init gates
+        self.dspine_proj = ModernCausalTransformerLM._make_dspine_proj(d_model)
+        self.dspine_gate = nn.ParameterList([nn.Parameter(torch.zeros(1, 1, d_model)) for _ in range(self.num_loops)])
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+
+    def add_loop(self, device):
+        d_model = self.cfg["d_model"]
+        self.loop_emb.append(nn.Parameter(torch.randn(1, 1, d_model, device=device) * 0.02))
+        self.loop_gates.append(nn.Parameter(torch.zeros(1, 1, d_model, device=device)))
+        self.dspine_gate.append(nn.Parameter(torch.zeros(1, 1, d_model, device=device)))
+        self.num_loops += 1
+        self.cfg["depth"] = self.num_loops
+        self.cfg["num_loops"] = self.num_loops
+
+    def forward(self, idx, return_layer_states: bool = False, early_exit_layers=None, return_hidden: bool = False):
+        x = self.tok_emb(idx)
+        layer_states = []
+        max_l = self.num_loops if early_exit_layers is None else max(1, min(int(early_exit_layers), self.num_loops))
+        for l_idx in range(max_l):
+            prev_h = torch.zeros_like(x)
+            if x.size(1) > 1:
+                prev_h[:, 1:, :] = x[:, :-1, :]
+            d_gate = torch.tanh(self.dspine_gate[l_idx]).to(x.dtype)
+            x = x + d_gate * self.dspine_proj(prev_h)
+            step_in = x + self.loop_emb[l_idx].to(x.dtype)
+            h_blk = self.shared_block(step_in)
+            l_gate = torch.tanh(self.loop_gates[l_idx]).to(x.dtype)
+            if l_idx == 0:
+                x = h_blk + l_gate * (h_blk - x)
+            else:
+                x = x + l_gate * (h_blk - step_in)
+            if return_layer_states:
+                layer_states.append(x)
+        h_final = self.norm_f(x)
+        logits = self.lm_head(h_final)
+        if return_hidden and return_layer_states:
+            return logits, layer_states, h_final
+        if return_hidden:
+            return logits, h_final
         if return_layer_states:
             return logits, layer_states
         return logits
@@ -2622,13 +2772,117 @@ def train_lm_steps(model: nn.Module, train_tensor: torch.Tensor, steps: int, lr:
 
 
 @torch.no_grad()
-def benchmark_dspine_speculative(model: ModernCausalTransformerLM, corpus, ctx: int, device, draft_k: int = 4):
+def compute_linear_cka(X, Y) -> float:
+    """Exact Linear CKA (arXiv:2405.07987): ||Y^T X||_F^2 / (||X^T X||_F * ||Y^T Y||_F)."""
+    xa = X.detach().cpu().double().numpy() if torch.is_tensor(X) else np.asarray(X, dtype=np.float64)
+    ya = Y.detach().cpu().double().numpy() if torch.is_tensor(Y) else np.asarray(Y, dtype=np.float64)
+    n = min(len(xa), len(ya))
+    if n < 2 or xa.ndim != 2 or ya.ndim != 2 or xa.shape[1] == 0 or ya.shape[1] == 0:
+        return 0.0
+    xa = xa[:n] - xa[:n].mean(axis=0, keepdims=True)
+    ya = ya[:n] - ya[:n].mean(axis=0, keepdims=True)
+    xtx = xa.T @ xa
+    yty = ya.T @ ya
+    norm_xx = float(np.linalg.norm(xtx, ord="fro"))
+    norm_yy = float(np.linalg.norm(yty, ord="fro"))
+    if (not math.isfinite(norm_xx)) or (not math.isfinite(norm_yy)) or norm_xx < 1e-12 or norm_yy < 1e-12:
+        return 0.0
+    ytx = ya.T @ xa
+    hsic = float(np.sum(ytx * ytx))
+    denom = norm_xx * norm_yy
+    if (not math.isfinite(hsic)) or (not math.isfinite(denom)) or denom <= 1e-12:
+        return 0.0
+    return float(max(0.0, min(1.0, hsic / denom)))
+
+
+@torch.no_grad()
+def compute_mutual_knn(X, Y, k: int = 8) -> float:
+    """Section 2.1 Mutual k-NN alignment on L2-normalized rows (cosine top-k excluding self)."""
+    xa = X.detach().cpu().double().numpy() if torch.is_tensor(X) else np.asarray(X, dtype=np.float64)
+    ya = Y.detach().cpu().double().numpy() if torch.is_tensor(Y) else np.asarray(Y, dtype=np.float64)
+    n = min(len(xa), len(ya))
+    if n < 2 or k <= 0:
+        return 0.0
+    k_eff = min(k, n - 1)
+    xa, ya = xa[:n], ya[:n]
+    na = np.linalg.norm(xa, axis=1, keepdims=True)
+    nb = np.linalg.norm(ya, axis=1, keepdims=True)
+    valid = (na.squeeze(-1) > 1e-12) & (nb.squeeze(-1) > 1e-12)
+    xa = np.where(na > 1e-12, xa / np.maximum(na, 1e-12), 0.0)
+    ya = np.where(nb > 1e-12, ya / np.maximum(nb, 1e-12), 0.0)
+    sim_a = xa @ xa.T
+    sim_b = ya @ ya.T
+    np.fill_diagonal(sim_a, -np.inf)
+    np.fill_diagonal(sim_b, -np.inf)
+    nn_a = np.argpartition(-sim_a, kth=k_eff - 1, axis=1)[:, :k_eff]
+    nn_b = np.argpartition(-sim_b, kth=k_eff - 1, axis=1)[:, :k_eff]
+    overlaps = 0.0
+    for i in range(n):
+        if valid[i]:
+            overlaps += len(set(nn_a[i].tolist()).intersection(nn_b[i].tolist())) / float(k_eff)
+    return float(max(0.0, min(1.0, overlaps / float(n))))
+
+
+@torch.no_grad()
+def benchmark_platonic_alignment_and_entropy(platonic_model, baseline_model, corpus, ctx: int, device):
+    """Measures exact Platonic Linear CKA & Mutual k-NN between compact PlatonicLoopedReasoningLM
+    and full-depth unrolled Baseline LM on held-out test batches, plus predictive Shannon entropy
+    and uncertainty-gated external fetch rate (H_norm > 0.45)."""
+    platonic_model.eval()
+    baseline_model.eval()
+    test_t = corpus["test"]
+    V = max(2, int(corpus["vocab_size"]))
+    log_v = math.log(float(V))
+
+    eff_ctx = min(ctx, max(1, len(test_t) - 1))
+    max_start = max(0, len(test_t) - eff_ctx)
+    n_win = min(8, max(1, len(test_t) // max(1, eff_ctx)))
+    starts = [min(max_start, int((i * max_start) // max(1, n_win))) for i in range(n_win)]
+    xb = torch.stack([test_t[s:s + eff_ctx] for s in starts]).to(device)
+
+    p_logits, p_hidden = platonic_model(xb, return_hidden=True)
+    _, b_hidden = baseline_model(xb, return_hidden=True)
+
+    hp = p_hidden.reshape(-1, p_hidden.size(-1))
+    hb = b_hidden.reshape(-1, b_hidden.size(-1))
+    if hp.size(0) > 512:
+        step = max(1, hp.size(0) // 512)
+        hp = hp[::step][:512]
+        hb = hb[::step][:512]
+
+    cka = compute_linear_cka(hp, hb)
+    mknn = compute_mutual_knn(hp, hb, k=8)
+
+    probs = F.softmax(p_logits.float(), dim=-1)
+    ent = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1) / log_v
+    mean_ent = float(ent.mean().item())
+    fetch_rate = float((ent > 0.45).float().mean().item())
+    param_comp = float(count_params(baseline_model)) / float(max(1, count_params(platonic_model)))
+    loop_d = int(getattr(platonic_model, "num_loops", platonic_model.cfg.get("depth", 3)))
+
+    print(
+        f"[swarm-gpu-platonic] loops={loop_d} | CKA={cka:.4f} | mKNN@8={mknn:.4f} "
+        f"| param_save={param_comp:.2f}x | mean_H={mean_ent:.4f} | fetch_rate={fetch_rate*100:.1f}%"
+    )
+    return {
+        "platonic_cka": round(cka, 6),
+        "platonic_mutual_knn": round(mknn, 6),
+        "loop_depth": loop_d,
+        "param_compression_vs_baseline": round(param_comp, 4),
+        "mean_entropy": round(mean_ent, 6),
+        "uncertainty_fetch_rate": round(fetch_rate, 6),
+    }
+
+
+@torch.no_grad()
+def benchmark_dspine_speculative(model: nn.Module, corpus, ctx: int, device, draft_k: int = 4):
     """Post-training DSpine k=4 Parallel Speculative Verification Benchmark."""
     model.eval()
     prompt_len = min(16, max(4, ctx // 4))
     max_new = min(48, max(16, ctx - prompt_len))
     prompt_ids = corpus["test"][:prompt_len].unsqueeze(0).to(device)
-    draft_layers = max(1, len(model.blocks) // 2)
+    total_depth = model.num_loops if hasattr(model, "num_loops") else len(model.blocks)
+    draft_layers = max(1, total_depth // 2)
 
     def run_standard(p_ids, n_tok):
         idx = p_ids.clone()
@@ -2735,17 +2989,24 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
     S = CFG["swarm_size"]
     P = CFG["passes"]
     steps = CFG["epochs_per_step"]
-    print(f"[swarm-gpu-lm] loaded {corpus['source']} (vocab={V}, train_toks={len(corpus['train'])}, ctx={ctx})")
+    is_platonic = (CFG["arch"] == "platonic")
+    print(f"[swarm-gpu-lm] arch={CFG['arch']} loaded {corpus['source']} (vocab={V}, train_toks={len(corpus['train'])}, ctx={ctx})")
 
+    # Full-depth unrolled ModernCausalTransformerLM serves as the reference Baseline.
     baseline = ModernCausalTransformerLM(V, CFG["hidden_dim"], CFG["n_heads"], CFG["depth"], ctx, CFG["dropout"]).to(device)
     train_lm_steps(baseline, corpus["train"], steps * (P + 1), CFG["lr"], CFG["weight_decay"], ctx, device, use_cuda)
     base_va_ppl, base_va_loss = eval_lm(baseline, corpus["val"], ctx, device)
     base_te_ppl, base_te_loss = eval_lm(baseline, corpus["test"], ctx, device)
 
+    def make_candidate_lm():
+        if is_platonic:
+            return PlatonicLoopedReasoningLM(V, CFG["hidden_dim"], CFG["n_heads"], max(3, CFG["depth"]), ctx, CFG["dropout"]).to(device)
+        return ModernCausalTransformerLM(V, CFG["hidden_dim"], CFG["n_heads"], CFG["depth"], ctx, CFG["dropout"]).to(device)
+
     slots = []
     for i in range(S):
         lr_i = CFG["lr"] * (0.85 if i % 2 == 0 else 1.2)
-        m = ModernCausalTransformerLM(V, CFG["hidden_dim"], CFG["n_heads"], CFG["depth"], ctx, CFG["dropout"]).to(device)
+        m = make_candidate_lm()
         train_lm_steps(m, corpus["train"], steps, lr_i, CFG["weight_decay"], ctx, device, use_cuda)
         va_ppl, va_loss = eval_lm(m, corpus["val"], ctx, device)
         slots.append({"id": i, "model": m, "lr": lr_i, "wd": CFG["weight_decay"], "dropout": CFG["dropout"],
@@ -2771,15 +3032,21 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
 
             cand = copy.deepcopy(slots[weaker]["model"]).to(device)
             c_lr, c_wd, c_drop = slots[weaker]["lr"], slots[weaker]["wd"], slots[weaker]["dropout"]
-            if chosen == "grow_depth" and cand.cfg["depth"] < 8:
-                cand.add_block(c_drop, device)
+            if chosen == "grow_depth":
+                if is_platonic and cand.num_loops < 8:
+                    cand.add_loop(device)
+                elif (not is_platonic) and cand.cfg["depth"] < 8:
+                    cand.add_block(c_drop, device)
             elif chosen == "tune_lr":
                 c_lr = max(1e-4, min(3e-3, c_lr * random.choice([0.65, 1.3])))
             elif chosen == "dropout_reg":
                 c_drop = min(0.30, c_drop + 0.05)
                 c_wd = min(0.05, c_wd * 1.6)
-                for blk in cand.blocks:
-                    blk.dropout = c_drop
+                if is_platonic:
+                    cand.shared_block.dropout = c_drop
+                else:
+                    for blk in cand.blocks:
+                        blk.dropout = c_drop
                 cand.cfg["dropout"] = c_drop
             elif chosen == "pair_graft":
                 p_sd = slots[better]["model"].state_dict()
@@ -2824,7 +3091,7 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
 
     out_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path(".")
     ckpt = {
-        "arch": "transformer",
+        "arch": CFG["arch"],
         "model_cfg": champ["model"].cfg,
         "state_dict": {k: v.cpu() for k, v in champ["model"].state_dict().items()},
         "stoi": corpus["stoi"],
@@ -2836,7 +3103,7 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
     dspine_bench = benchmark_dspine_speculative(champ["model"], corpus, ctx, device, draft_k=4)
 
     metrics = {
-        "arch": "transformer",
+        "arch": CFG["arch"],
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if use_cuda else "cpu",
         "gpu_count": torch.cuda.device_count() if use_cuda else 0,
@@ -2862,6 +3129,9 @@ def run_lm_swarm_sort(device, use_cuda: bool, t0: float):
         "dspine_exact_parity": dspine_bench["dspine_exact_parity"],
         "dspine_speedup_x": dspine_bench["dspine_speedup_x"],
     }
+    if is_platonic:
+        plat_bench = benchmark_platonic_alignment_and_entropy(champ["model"], baseline, corpus, ctx, device)
+        metrics.update(plat_bench)
     return out_dir, metrics, lineage
 
 
@@ -2903,7 +3173,7 @@ def main():
     else:
         print("[swarm-gpu] running on CPU")
 
-    if CFG["arch"] == "transformer":
+    if CFG["arch"] in ("transformer", "platonic"):
         out_dir, metrics, lineage = run_lm_swarm_sort(device, use_cuda, t0)
     else:
         out_dir, metrics, lineage = run_tabular_swarm_sort(device, use_cuda, t0)
@@ -2963,6 +3233,7 @@ mod tests {
             KaggleModelArch::Moe,
             KaggleModelArch::Conv1d,
             KaggleModelArch::TransformerLm,
+            KaggleModelArch::PlatonicCore,
         ] {
             let cfg = KaggleBuildConfig {
                 request: format!("test {} gpu model", arch.name()),
@@ -3120,6 +3391,89 @@ mod tests {
         assert!(KAGGLE_TRAIN_TEMPLATE.contains("self.dspine_proj"));
         assert!(KAGGLE_TRAIN_TEMPLATE.contains("self.dspine_gate"));
         assert!(KAGGLE_TRAIN_TEMPLATE.contains("benchmark_dspine_speculative"));
+    }
+
+    #[test]
+    fn v07_kaggle_metrics_parser_extracts_platonic_telemetry_and_cpu_clamp() {
+        assert_eq!(KaggleModelArch::from_str("platonic").unwrap(), KaggleModelArch::PlatonicCore);
+        assert_eq!(KaggleModelArch::from_str("looped").unwrap(), KaggleModelArch::PlatonicCore);
+        assert_eq!(KaggleModelArch::from_str("reasoning").unwrap(), KaggleModelArch::PlatonicCore);
+        assert_eq!(KaggleModelArch::from_str("platonic-core").unwrap(), KaggleModelArch::PlatonicCore);
+        assert_eq!(KaggleModelArch::PlatonicCore.name(), "platonic");
+        assert!(KaggleModelArch::PlatonicCore.is_lm());
+
+        let plat_json = r#"{
+            "arch": "platonic",
+            "device": "cuda",
+            "gpu_name": "Tesla T4",
+            "gpu_count": 2,
+            "dataset_source": "hf:roneneldan/TinyStories",
+            "metric_name": "perplexity",
+            "higher_is_better": false,
+            "train_samples": 12000,
+            "val_samples": 2000,
+            "test_samples": 2000,
+            "param_count": 880000,
+            "baseline_val_metric": 6.2,
+            "swarm_val_metric": 5.4,
+            "baseline_test_metric": 6.4,
+            "swarm_test_metric": 5.3,
+            "baseline_test_loss": 1.856,
+            "swarm_test_loss": 1.667,
+            "dspine_avg_accepted_len": 2.9,
+            "dspine_exact_parity": true,
+            "dspine_speedup_x": 1.55,
+            "platonic_cka": 0.9142,
+            "platonic_mutual_knn": 0.7850,
+            "loop_depth": 4,
+            "param_compression_vs_baseline": 3.85,
+            "mean_entropy": 0.3412,
+            "uncertainty_fetch_rate": 0.2150
+        }"#;
+        let m = parse_kaggle_metrics_json(plat_json).expect("parse v0.7 platonic metrics");
+        assert_eq!(m.arch, "platonic");
+        assert!((m.platonic_cka.unwrap() - 0.9142).abs() < 1e-6);
+        assert!((m.platonic_mutual_knn.unwrap() - 0.7850).abs() < 1e-6);
+        assert_eq!(m.loop_depth, Some(4));
+        assert!((m.param_compression_vs_baseline.unwrap() - 3.85).abs() < 1e-6);
+        assert!((m.mean_entropy.unwrap() - 0.3412).abs() < 1e-6);
+        assert!((m.uncertainty_fetch_rate.unwrap() - 0.2150).abs() < 1e-6);
+
+        // Tier-0 CPU clamp must bound PlatonicCore just like TransformerLm.
+        let pool = ProviderPool::from_env(false, Some(0), 5);
+        let cpu_cfg = KaggleBuildConfig {
+            request: "platonic looped reasoning core on cpu".to_string(),
+            arch: KaggleModelArch::PlatonicCore,
+            accelerator: KaggleAccelerator::Cpu,
+            is_private: true,
+            enable_internet: false,
+            kaggle_dataset: None,
+            hf_dataset: None,
+            local_data_path: None,
+            slug: None,
+            swarm_size: 2,
+            passes: 1,
+            epochs_per_step: Some(2),
+            rounds: 1,
+            timeout_secs: 120,
+            poll_interval_secs: 10,
+            dry_run: true,
+            out_dir: env::temp_dir().join("swarm_sort_plat_cpu_clamp"),
+            seed: 42,
+            research_brief: None,
+            verbose: false,
+        };
+        let spec = plan_kaggle_round_spec(&cpu_cfg, 1, None, None, &pool);
+        assert!(spec.hidden_dim <= 128);
+        assert!(spec.depth <= 3);
+        assert!(spec.batch_size <= 16);
+        assert!(spec.ctx_len <= 64);
+
+        // Verify v0.7 template upgrades are present.
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("class PlatonicLoopedReasoningLM"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("def compute_linear_cka"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("def compute_mutual_knn"));
+        assert!(KAGGLE_TRAIN_TEMPLATE.contains("benchmark_platonic_alignment_and_entropy"));
     }
 
     #[test]

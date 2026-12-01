@@ -1133,7 +1133,7 @@ impl TransformerLm {
 
 // ---------- Transformer math primitives ----------
 
-fn rms_norm_forward(x: &[f64], gamma: &[f64], t_len: usize, d: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn rms_norm_forward(x: &[f64], gamma: &[f64], t_len: usize, d: usize) -> (Vec<f64>, Vec<f64>) {
     let eps = 1e-6;
     let mut out = vec![0.0; t_len * d];
     let mut inv_rms = vec![0.0; t_len];
@@ -1230,7 +1230,7 @@ fn matmul_t_seq_backward(
     d_x
 }
 
-fn forward_block_inference(blk: &TransformerBlock, x: &[f64], t_len: usize, qbits: Option<u32>) -> Vec<f64> {
+pub(crate) fn forward_block_inference(blk: &TransformerBlock, x: &[f64], t_len: usize, qbits: Option<u32>) -> Vec<f64> {
     let d = blk.d_model;
     let h_cnt = blk.n_heads;
     let d_h = d / h_cnt;

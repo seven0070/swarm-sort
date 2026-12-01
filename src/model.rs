@@ -1029,6 +1029,28 @@ impl NeuralModel {
         h
     }
 
+    /// Returns the penultimate hidden feature vector for a single sample
+    /// (output of the last hidden layer before the final classification head,
+    /// or the frontend output when the model has <= 1 dense layer).
+    pub fn hidden_representation_single(&self, input: &[f64]) -> Vec<f64> {
+        let mut h = self.forward_frontend(input);
+        if self.layers.len() > 1 {
+            for layer in &self.layers[..self.layers.len() - 1] {
+                let (_, out) = layer.forward(&h);
+                h = out;
+            }
+        }
+        h
+    }
+
+    /// Returns penultimate hidden feature vectors for all `samples`.
+    pub fn hidden_representations(&self, samples: &[Sample]) -> Vec<Vec<f64>> {
+        samples
+            .iter()
+            .map(|s| self.hidden_representation_single(&s.features))
+            .collect()
+    }
+
     pub fn predict_probs(&self, input: &[f64]) -> Vec<f64> {
         softmax(&self.predict_logits(input))
     }
@@ -1344,6 +1366,496 @@ impl NeuralModel {
             }
             let norm = sq_norm.sqrt();
             if norm > self.hparams.grad_clip && norm.is_finite() {
+                let scale = self.hparams.grad_clip / norm;
+                for lg in &mut grads {
+                    for g in &mut lg.d_w {
+                        *g *= scale;
+                    }
+                    for g in &mut lg.d_b {
+                        *g *= scale;
+                    }
+                }
+                if let Some(mg) = &mut moe_grads {
+                    for g in &mut mg.d_gw {
+                        *g *= scale;
+                    }
+                    for g in &mut mg.d_gb {
+                        *g *= scale;
+                    }
+                    for e in &mut mg.d_ew {
+                        for g in e {
+                            *g *= scale;
+                        }
+                    }
+                    for e in &mut mg.d_eb {
+                        for g in e {
+                            *g *= scale;
+                        }
+                    }
+                }
+                if let Some(cg) = &mut conv_grads {
+                    for g in &mut cg.d_w {
+                        *g *= scale;
+                    }
+                    for g in &mut cg.d_b {
+                        *g *= scale;
+                    }
+                }
+            }
+
+            let t = self.adam_step as i32;
+            let b1 = self.hparams.beta1;
+            let b2 = self.hparams.beta2;
+            let bc1 = 1.0 - b1.powi(t);
+            let bc2 = 1.0 - b2.powi(t);
+            let lr = self.hparams.lr;
+
+            for (layer, lg) in self.layers.iter_mut().zip(grads.iter()) {
+                adam_apply(&mut layer.weights, &mut layer.m_w, &mut layer.v_w, &lg.d_w, lr, b1, b2, bc1, bc2, eps);
+                adam_apply(&mut layer.biases, &mut layer.m_b, &mut layer.v_b, &lg.d_b, lr, b1, b2, bc1, bc2, eps);
+            }
+            if let (Some(m), Some(mg)) = (&mut self.moe, &moe_grads) {
+                adam_apply(&mut m.gate_w, &mut m.m_gw, &mut m.v_gw, &mg.d_gw, lr, b1, b2, bc1, bc2, eps);
+                adam_apply(&mut m.gate_b, &mut m.m_gb, &mut m.v_gb, &mg.d_gb, lr, b1, b2, bc1, bc2, eps);
+                for e in 0..m.num_experts {
+                    adam_apply(&mut m.expert_w[e], &mut m.m_ew[e], &mut m.v_ew[e], &mg.d_ew[e], lr, b1, b2, bc1, bc2, eps);
+                    adam_apply(&mut m.expert_b[e], &mut m.m_eb[e], &mut m.v_eb[e], &mg.d_eb[e], lr, b1, b2, bc1, bc2, eps);
+                }
+            }
+            if let (Some(conv), Some(cg)) = (&mut self.conv1d, &conv_grads) {
+                adam_apply(&mut conv.weights, &mut conv.m_w, &mut conv.v_w, &cg.d_w, lr, b1, b2, bc1, bc2, eps);
+                adam_apply(&mut conv.biases, &mut conv.m_b, &mut conv.v_b, &cg.d_b, lr, b1, b2, bc1, bc2, eps);
+            }
+        }
+        last_loss
+    }
+
+    /// Computes exact analytical gradients for Platonic Distillation:
+    ///   L = (1 - kd_weight) * CE(z_S, y)
+    ///     + kd_weight * T^2 * KL(softmax(z_T / T) || softmax(z_S / T))
+    ///     + gram_weight * (1 - LinearCKA(H_S, H_T))
+    ///     + L2
+    /// where `H_S` and `H_T` are the penultimate hidden representations (can have `d_S != d_T`).
+    #[allow(clippy::too_many_arguments)]
+    fn compute_platonic_distill_gradients(
+        &self,
+        samples: &[Sample],
+        teacher_soft_targets: &[Vec<f64>],
+        teacher_centered: &[Vec<f64>],
+        teacher_norm_yy: f64,
+        kd_weight: f64,
+        gram_weight: f64,
+        temp: f64,
+    ) -> (f64, Vec<LayerGrads>, Option<MoeGrads>, Option<Conv1dGrads>) {
+        let num_layers = self.layers.len();
+        let mut grads: Vec<LayerGrads> = self
+            .layers
+            .iter()
+            .map(|l| LayerGrads {
+                d_w: vec![0.0; l.weights.len()],
+                d_b: vec![0.0; l.biases.len()],
+            })
+            .collect();
+
+        let mut moe_grads = self.moe.as_ref().map(|m| MoeGrads {
+            d_gw: vec![0.0; m.gate_w.len()],
+            d_gb: vec![0.0; m.gate_b.len()],
+            d_ew: m.expert_w.iter().map(|v| vec![0.0; v.len()]).collect(),
+            d_eb: m.expert_b.iter().map(|v| vec![0.0; v.len()]).collect(),
+        });
+
+        let mut conv_grads = self.conv1d.as_ref().map(|c| Conv1dGrads {
+            d_w: vec![0.0; c.weights.len()],
+            d_b: vec![0.0; c.biases.len()],
+        });
+
+        let n = samples.len();
+        if n == 0 || num_layers == 0 {
+            return (0.0, grads, moe_grads, conv_grads);
+        }
+
+        // Forward pass for all samples to collect penultimate representations for exact Gram/CKA alignment.
+        let mut moe_caches: Vec<Option<MoeCache>> = Vec::with_capacity(n);
+        let mut conv_caches: Vec<Option<Conv1dCache>> = Vec::with_capacity(n);
+        let mut all_inputs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n);
+        let mut all_pre_acts: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n);
+        let mut all_logits: Vec<Vec<f64>> = Vec::with_capacity(n);
+
+        for sample in samples {
+            let mut moe_cache = None;
+            let mut conv_cache = None;
+            let mut current = if let Some(m) = &self.moe {
+                let (out, c) = m.forward(&sample.features);
+                moe_cache = Some(c);
+                out
+            } else if let Some(conv) = &self.conv1d {
+                let (out, c) = conv.forward(&sample.features);
+                conv_cache = Some(c);
+                out
+            } else {
+                sample.features.clone()
+            };
+
+            let mut inputs: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
+            let mut pre_acts: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
+            for layer in &self.layers {
+                inputs.push(current.clone());
+                let (pre, out) = layer.forward(&current);
+                pre_acts.push(pre);
+                current = out;
+            }
+            moe_caches.push(moe_cache);
+            conv_caches.push(conv_cache);
+            all_inputs.push(inputs);
+            all_pre_acts.push(pre_acts);
+            all_logits.push(current);
+        }
+
+        // Batch-level exact analytical gradient of L_cka = 1 - LinearCKA(H_S, H_T) wrt H_S.
+        let d_s = all_inputs[0][num_layers - 1].len();
+        let mut d_cka_h: Vec<Vec<f64>> = vec![vec![0.0; d_s]; n];
+        let mut cka_loss = 0.0;
+
+        if gram_weight > 0.0
+            && n >= 2
+            && d_s > 0
+            && teacher_centered.len() == n
+            && teacher_norm_yy.is_finite()
+            && teacher_norm_yy > 1e-12
+        {
+            let d_t = teacher_centered[0].len();
+            if d_t > 0 {
+                // Column-center student penultimate features X [n, d_s].
+                let mut mean_s = vec![0.0; d_s];
+                for inp in &all_inputs {
+                    let h = &inp[num_layers - 1];
+                    for c in 0..d_s {
+                        mean_s[c] += h[c];
+                    }
+                }
+                for m in &mut mean_s {
+                    *m /= n as f64;
+                }
+                let mut x_c = vec![vec![0.0; d_s]; n];
+                for i in 0..n {
+                    let h = &all_inputs[i][num_layers - 1];
+                    for c in 0..d_s {
+                        x_c[i][c] = h[c] - mean_s[c];
+                    }
+                }
+
+                // Compute X^T X [d_s, d_s] and Y^T X [d_t, d_s].
+                let mut xtx = vec![0.0; d_s * d_s];
+                let mut ytx = vec![0.0; d_t * d_s];
+                for i in 0..n {
+                    let xi = &x_c[i];
+                    let yi = &teacher_centered[i];
+                    for a in 0..d_s {
+                        let xa = xi[a];
+                        let off = a * d_s;
+                        for b in 0..d_s {
+                            xtx[off + b] += xa * xi[b];
+                        }
+                    }
+                    for m in 0..d_t {
+                        let ym = yi[m];
+                        let off = m * d_s;
+                        for b in 0..d_s {
+                            ytx[off + b] += ym * xi[b];
+                        }
+                    }
+                }
+
+                let norm_xx = xtx.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let hsic_xy: f64 = ytx.iter().map(|v| v * v).sum();
+                let denom = norm_xx * teacher_norm_yy;
+                if norm_xx.is_finite()
+                    && hsic_xy.is_finite()
+                    && denom.is_finite()
+                    && norm_xx > 1e-10
+                    && denom > 1e-12
+                {
+                    let cka = (hsic_xy / denom).clamp(0.0, 1.0);
+                    cka_loss = 1.0 - cka;
+                    let coeff_x = cka / norm_xx;
+                    let coeff_y = 1.0 / teacher_norm_yy;
+                    let scale_all = 2.0 / norm_xx;
+
+                    for i in 0..n {
+                        let xi = &x_c[i];
+                        let yi = &teacher_centered[i];
+                        for c in 0..d_s {
+                            let mut x_xtx_ic = 0.0;
+                            for a in 0..d_s {
+                                x_xtx_ic += xi[a] * xtx[a * d_s + c];
+                            }
+                            let mut y_ytx_ic = 0.0;
+                            for m in 0..d_t {
+                                y_ytx_ic += yi[m] * ytx[m * d_s + c];
+                            }
+                            let g = scale_all * (coeff_x * x_xtx_ic - coeff_y * y_ytx_ic);
+                            d_cka_h[i][c] = if g.is_finite() { g } else { 0.0 };
+                        }
+                    }
+                }
+            }
+        }
+
+        // Backward pass combining task CE + KL logit distillation + Platonic CKA Gram gradient.
+        let ce_weight = (1.0 - kd_weight).clamp(0.0, 1.0);
+        let eff_temp = temp.max(0.25);
+        let gram_scale = gram_weight * (n as f64);
+        let mut loss_sum = 0.0;
+
+        for (s_idx, sample) in samples.iter().enumerate() {
+            let logits = &all_logits[s_idx];
+            let probs = softmax(logits);
+            let ce_loss = -probs[sample.label].max(1e-12).ln();
+
+            let mut grad_out = vec![0.0; logits.len()];
+            for c in 0..logits.len() {
+                let target = if c == sample.label { 1.0 } else { 0.0 };
+                grad_out[c] += ce_weight * (probs[c] - target);
+            }
+
+            let mut kd_loss = 0.0;
+            if kd_weight > 0.0 && s_idx < teacher_soft_targets.len() {
+                let t_probs = &teacher_soft_targets[s_idx];
+                if t_probs.len() == logits.len() {
+                    let scaled: Vec<f64> = logits.iter().map(|&z| z / eff_temp).collect();
+                    let s_soft = softmax(&scaled);
+                    for c in 0..logits.len() {
+                        let pt = t_probs[c].max(1e-12);
+                        let ps = s_soft[c].max(1e-12);
+                        kd_loss += pt * (pt.ln() - ps.ln());
+                        grad_out[c] += kd_weight * eff_temp * (s_soft[c] - t_probs[c]);
+                    }
+                    kd_loss *= eff_temp * eff_temp;
+                }
+            }
+            loss_sum += ce_weight * ce_loss + kd_weight * kd_loss;
+
+            let inputs = &all_inputs[s_idx];
+            let pre_acts = &all_pre_acts[s_idx];
+
+            for l_idx in (0..num_layers).rev() {
+                let layer = &self.layers[l_idx];
+                let x = &inputs[l_idx];
+                let pre = &pre_acts[l_idx];
+
+                let mut delta = vec![0.0; layer.out_dim];
+                for o in 0..layer.out_dim {
+                    delta[o] = grad_out[o] * layer.activation.deriv(pre[o]);
+                }
+
+                let lg = &mut grads[l_idx];
+                for o in 0..layer.out_dim {
+                    let d = delta[o];
+                    lg.d_b[o] += d;
+                    let row_offset = o * layer.in_dim;
+                    for i in 0..layer.in_dim {
+                        lg.d_w[row_offset + i] += d * x[i];
+                    }
+                }
+
+                let need_grad_in = l_idx > 0 || self.moe.is_some() || self.conv1d.is_some();
+                if need_grad_in {
+                    let mut grad_in = vec![0.0; layer.in_dim];
+                    for o in 0..layer.out_dim {
+                        let d = delta[o];
+                        let row_offset = o * layer.in_dim;
+                        for i in 0..layer.in_dim {
+                            grad_in[i] += layer.weights[row_offset + i] * d;
+                        }
+                    }
+                    if layer.residual && layer.in_dim == layer.out_dim {
+                        for i in 0..layer.in_dim {
+                            grad_in[i] += grad_out[i];
+                        }
+                    }
+                    // Inject exact Platonic Gram/CKA gradient at penultimate hidden representation.
+                    if l_idx + 1 == num_layers && gram_scale > 0.0 && grad_in.len() == d_s {
+                        for i in 0..d_s {
+                            grad_in[i] += gram_scale * d_cka_h[s_idx][i];
+                        }
+                    }
+                    grad_out = grad_in;
+                }
+            }
+
+            if let (Some(m), Some(mc), Some(mg)) = (&self.moe, &moe_caches[s_idx], &mut moe_grads) {
+                m.backward_accumulate(&sample.features, mc, &grad_out, mg);
+            }
+            if let (Some(conv), Some(cc), Some(cg)) =
+                (&self.conv1d, &conv_caches[s_idx], &mut conv_grads)
+            {
+                conv.backward_accumulate(&sample.features, cc, &grad_out, cg);
+            }
+        }
+
+        let inv_n = 1.0 / (n as f64).max(1.0);
+        let mut l2_penalty = 0.0;
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let lg = &mut grads[l_idx];
+            for (gw, &w) in lg.d_w.iter_mut().zip(layer.weights.iter()) {
+                *gw = (*gw) * inv_n + self.hparams.l2 * w;
+                l2_penalty += 0.5 * self.hparams.l2 * w * w;
+            }
+            for gb in &mut lg.d_b {
+                *gb *= inv_n;
+            }
+        }
+
+        if let (Some(m), Some(mg)) = (&self.moe, &mut moe_grads) {
+            for (g, &w) in mg.d_gw.iter_mut().zip(m.gate_w.iter()) {
+                *g = (*g) * inv_n + self.hparams.l2 * w;
+                l2_penalty += 0.5 * self.hparams.l2 * w * w;
+            }
+            for g in &mut mg.d_gb {
+                *g *= inv_n;
+            }
+            for e in 0..m.num_experts {
+                for (g, &w) in mg.d_ew[e].iter_mut().zip(m.expert_w[e].iter()) {
+                    *g = (*g) * inv_n + self.hparams.l2 * w;
+                    l2_penalty += 0.5 * self.hparams.l2 * w * w;
+                }
+                for g in &mut mg.d_eb[e] {
+                    *g *= inv_n;
+                }
+            }
+        }
+
+        if let (Some(conv), Some(cg)) = (&self.conv1d, &mut conv_grads) {
+            for (g, &w) in cg.d_w.iter_mut().zip(conv.weights.iter()) {
+                *g = (*g) * inv_n + self.hparams.l2 * w;
+                l2_penalty += 0.5 * self.hparams.l2 * w * w;
+            }
+            for g in &mut cg.d_b {
+                *g *= inv_n;
+            }
+        }
+
+        (
+            loss_sum * inv_n + gram_weight * cka_loss + l2_penalty,
+            grads,
+            moe_grads,
+            conv_grads,
+        )
+    }
+
+    /// Trains this student model via **Platonic Distillation** (task CE + KL logit
+    /// distillation + exact analytical Linear CKA / Gram-matrix geometry alignment
+    /// against `teacher_logits` and `teacher_feats`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_platonic_distill_adam(
+        &mut self,
+        samples: &[Sample],
+        teacher_logits: &[Vec<f64>],
+        teacher_feats: &[Vec<f64>],
+        steps: usize,
+        kd_weight: f64,
+        gram_weight: f64,
+        temp: f64,
+    ) -> f64 {
+        let eff_temp = temp.max(0.25);
+        let teacher_soft_targets: Vec<Vec<f64>> = teacher_logits
+            .iter()
+            .map(|zl| {
+                let scaled: Vec<f64> = zl.iter().map(|&z| z / eff_temp).collect();
+                softmax(&scaled)
+            })
+            .collect();
+
+        // Pre-center teacher penultimate representations and compute ||Y^T Y||_F once.
+        let n = samples.len();
+        let (teacher_centered, teacher_norm_yy) = if n >= 2 && teacher_feats.len() == n {
+            let d_t = teacher_feats[0].len();
+            if d_t > 0
+                && teacher_feats
+                    .iter()
+                    .all(|v| v.len() == d_t && v.iter().all(|x| x.is_finite()))
+            {
+                let mut mean_t = vec![0.0; d_t];
+                for row in teacher_feats {
+                    for c in 0..d_t {
+                        mean_t[c] += row[c];
+                    }
+                }
+                for m in &mut mean_t {
+                    *m /= n as f64;
+                }
+                let mut y_c = vec![vec![0.0; d_t]; n];
+                for i in 0..n {
+                    for c in 0..d_t {
+                        y_c[i][c] = teacher_feats[i][c] - mean_t[c];
+                    }
+                }
+                let mut yty = vec![0.0; d_t * d_t];
+                for yi in &y_c {
+                    for a in 0..d_t {
+                        let ya = yi[a];
+                        let off = a * d_t;
+                        for b in 0..d_t {
+                            yty[off + b] += ya * yi[b];
+                        }
+                    }
+                }
+                let norm_yy = yty.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if norm_yy.is_finite() && norm_yy > 1e-12 {
+                    (y_c, norm_yy)
+                } else {
+                    (Vec::new(), 0.0)
+                }
+            } else {
+                (Vec::new(), 0.0)
+            }
+        } else {
+            (Vec::new(), 0.0)
+        };
+
+        let mut last_loss = 0.0;
+        let eps = 1e-8;
+        for _ in 0..steps {
+            let (loss, mut grads, mut moe_grads, mut conv_grads) = self
+                .compute_platonic_distill_gradients(
+                    samples,
+                    &teacher_soft_targets,
+                    &teacher_centered,
+                    teacher_norm_yy,
+                    kd_weight,
+                    gram_weight,
+                    eff_temp,
+                );
+            if loss.is_finite() {
+                last_loss = loss;
+            }
+
+            let mut sq_norm = 0.0;
+            for lg in &grads {
+                sq_norm += lg.d_w.iter().map(|g| g * g).sum::<f64>();
+                sq_norm += lg.d_b.iter().map(|g| g * g).sum::<f64>();
+            }
+            if let Some(mg) = &moe_grads {
+                sq_norm += mg.d_gw.iter().map(|g| g * g).sum::<f64>();
+                sq_norm += mg.d_gb.iter().map(|g| g * g).sum::<f64>();
+                for e in &mg.d_ew {
+                    sq_norm += e.iter().map(|g| g * g).sum::<f64>();
+                }
+                for e in &mg.d_eb {
+                    sq_norm += e.iter().map(|g| g * g).sum::<f64>();
+                }
+            }
+            if let Some(cg) = &conv_grads {
+                sq_norm += cg.d_w.iter().map(|g| g * g).sum::<f64>();
+                sq_norm += cg.d_b.iter().map(|g| g * g).sum::<f64>();
+            }
+            let norm = sq_norm.sqrt();
+            if !norm.is_finite() {
+                continue;
+            }
+            self.adam_step += 1;
+            if norm > self.hparams.grad_clip {
                 let scale = self.hparams.grad_clip / norm;
                 for lg in &mut grads {
                     for g in &mut lg.d_w {
