@@ -9,6 +9,7 @@ use crate::dataset::TaskKind;
 use crate::factory::FactoryLang;
 use crate::model::ModelFamily;
 use crate::providers::{extract_json_string_for_key, ProviderPool};
+use crate::research_web::ResearchDossier;
 use crate::roster::{RosterMode, SwarmRoster};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,14 +82,15 @@ pub struct ModelBlueprint {
     pub rationale: String,
 }
 
-/// Resolves a plain-English `--request` + optional `--data` + explicit hints into a
-/// concrete runnable `ModelBlueprint`.
+/// Resolves a plain-English `--request` + optional `--data` + optional live `ResearchDossier`
+/// into a concrete runnable `ModelBlueprint`.
 pub fn plan_blueprint(
     request: &str,
     data_path: Option<&str>,
     backend_hint: BuildBackend,
     arch_hint: RequestedArch,
     factory_lang_hint: Option<FactoryLang>,
+    dossier: Option<&ResearchDossier>,
     pool: &ProviderPool,
 ) -> ModelBlueprint {
     let low = request.to_ascii_lowercase();
@@ -97,7 +99,6 @@ pub fn plan_blueprint(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    // Deterministic baseline inference from request text & data extension.
     let wants_factory = backend_hint == BuildBackend::Factory
         || (backend_hint == BuildBackend::Auto
             && (low.contains("factory")
@@ -117,6 +118,8 @@ pub fn plan_blueprint(
                 || low.contains("chatbot")
                 || low.contains("text gen")
                 || low.contains("next token")
+                || low.contains("story")
+                || low.contains("stories")
                 || low.contains("gpt")
                 || low.contains("llm")));
 
@@ -125,7 +128,17 @@ pub fn plan_blueprint(
         RequestedArch::Conv1d => ModelFamily::Conv1d,
         RequestedArch::Mlp => ModelFamily::Mlp,
         _ => {
-            if low.contains("moe") || low.contains("expert") || low.contains("router") {
+            if let Some(rec) = dossier.and_then(|d| d.recommended_arch.as_deref()) {
+                if let Ok(f) = ModelFamily::from_str(rec) {
+                    f
+                } else if low.contains("moe") || low.contains("expert") || low.contains("router") {
+                    ModelFamily::Moe
+                } else if low.contains("conv") || low.contains("wave") || low.contains("signal") {
+                    ModelFamily::Conv1d
+                } else {
+                    ModelFamily::Mlp
+                }
+            } else if low.contains("moe") || low.contains("expert") || low.contains("router") {
                 ModelFamily::Moe
             } else if low.contains("conv")
                 || low.contains("cnn")
@@ -160,7 +173,7 @@ pub fn plan_blueprint(
         }
     });
 
-    // Optional live `neon` Architect review when cloud keys are available and mode/arch is Auto.
+    // Optional live `neon` Architect review informed by live ResearchDossier.
     let mut llm_plan: Option<(String, String, String, String)> = None;
     if pool.llm_enabled
         && pool.has_any_cloud_key()
@@ -168,17 +181,21 @@ pub fn plan_blueprint(
     {
         let roster = SwarmRoster::build(RosterMode::Core4, 4, 4, 4);
         let neon = &roster.agents[0];
-        let sys = "You are 'neon', Swarm Sort Lead Architect. Map the user's AI model request to a blueprint. \
+        let sys = "You are 'neon', Swarm Sort Lead Architect. Map the user's AI model request and live research dossier to a blueprint. \
                    Reply ONLY with compact JSON: \
                    {\"mode\":\"native_vector|native_lm|code_factory\",\"family\":\"mlp|moe|conv1d|transformer\",\"lang\":\"python|rust\",\"reason\":\"short\"}";
+        let research_ctx = dossier
+            .map(ResearchDossier::prompt_brief)
+            .unwrap_or_else(|| "none".to_string());
         let usr = format!(
-            "request=\"{}\" data_file=\"{}\" backend_hint=\"{:?}\" arch_hint=\"{:?}\"",
+            "request=\"{}\" data_file=\"{}\" backend_hint=\"{:?}\" arch_hint=\"{:?}\" live_research=\"{}\"",
             request,
             data_path.unwrap_or("none"),
             backend_hint,
-            arch_hint
+            arch_hint,
+            research_ctx
         );
-        if let Some(resp) = pool.request_with_failover(&neon.routes, sys, &usr, 160, 0.1) {
+        if let Some(resp) = pool.request_with_failover(&neon.routes, sys, &usr, 180, 0.1) {
             if let Some(mode) = extract_json_string_for_key(&resp.content, "mode") {
                 let fam = extract_json_string_for_key(&resp.content, "family").unwrap_or_default();
                 let lang = extract_json_string_for_key(&resp.content, "lang").unwrap_or_default();
@@ -245,7 +262,13 @@ pub fn plan_blueprint(
                     rationale: format!("neon selected Code-Synthesizing Factory ({})", fl.name()),
                 };
             }
-            if mode.eq_ignore_ascii_case("native_lm") || fam.eq_ignore_ascii_case("transformer") {
+            let lm_allowed = wants_lm
+                || (!low.contains("moe")
+                    && !low.contains("conv")
+                    && !low.contains("tabular")
+                    && !low.contains("diagnosis")
+                    && !low.contains("classifier"));
+            if lm_allowed && (mode.eq_ignore_ascii_case("native_lm") || fam.eq_ignore_ascii_case("transformer")) {
                 return ModelBlueprint {
                     request: request.to_string(),
                     plan: ResolvedPlan::NativeTransformerLm {

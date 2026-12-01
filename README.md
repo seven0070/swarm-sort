@@ -1,62 +1,55 @@
-# `swarm-sort` (v0.3 — Request-Driven AI Model Builder & Code-Synthesizing Swarm Sort)
+# `swarm-sort` (v0.4 — Live-Researched AI Model Builder & Code-Synthesizing Swarm Sort)
 
-A zero-dependency pure-Rust **Swarm Sort** engine that takes a plain-English AI model request (`--request "..."`) + optional data (`--data <csv|txt>`), plans a blueprint, and builds a complete, trained, runnable AI model from inside an **Odd-Even Parallel Pairwise Swarm Sort** powered by an auto-scaling **Elemental Swarm** (`neon`, `carbon`, `argon`, `hydrogen`, `helium`, `lithium`, `boron`, `silicon`, ...) across **NVIDIA NIM**, **Token Harbor**, and deterministic **Local Rust TCB**.
+A zero-dependency pure-Rust **Swarm Sort** engine that researches your requested AI topic live across **arXiv**, **Hugging Face Hub**, and **GitHub**, discovers and validates open datasets from **Hugging Face Datasets Server**, plans a model blueprint, and builds a complete, trained, runnable AI model from inside an **Odd-Even Parallel Pairwise Swarm Sort** powered by an auto-scaling **Elemental Swarm** (`neon`, `carbon`, `argon`, `hydrogen`, `helium`, `lithium`, `boron`, `silicon`, ...) across **NVIDIA NIM**, **Token Harbor**, and deterministic **Local Rust TCB**.
 
-## What `v0.3` Builds End-to-End
+## What `v0.4.0` Does End-to-End
 
-1. **Native Multi-Architecture Models (`build` + `predict` / `generate`)**
-   - **MLP (`--arch mlp`)** — Dynamic residual multi-layer perceptron (`relu`/`tanh`/`gelu`/`silu`, `+R` skips)
-   - **Mixture-of-Experts (`--arch moe`)** — Learned softmax router + parallel expert FFNs (grows experts inside Swarm Sort)
-   - **1D ConvNet (`--arch conv1d`)** — Learned 1D sliding convolution filters + global mean/max pooling (grows filters inside Swarm Sort; includes 1D `waveforms` signal benchmark)
-   - **Causal Transformer LM (`--arch transformer`)** — Pure-Rust Pre-RMSNorm, Causal Multi-Head Self-Attention, GELU FFN, dynamic block & FFN growth, IEEE-754 bit-sensitivity scan & refinement, JSON checkpoint export, and autoregressive text generation (`generate`)
-   - **Custom Data Loaders (`--data`)** — Tabular `.csv` loader (auto-header, string/int labels, train-only zero-leakage z-score normalization saved into the checkpoint) and `.txt` corpus loader for LM training
-   - **Live Inference CLI** — `predict` (single vector or batch CSV with human class names & probabilities) and `generate` (prompt-conditioned autoregressive text sampling)
+1. **Live World Research Stage (`research` & `--live-research`)** — [src/research_web.rs](src/research_web.rs)
+   - Queries **arXiv** (`export.arxiv.org`), **Hugging Face Hub** (`/api/models` + `/api/datasets`), and **GitHub Search** in parallel.
+   - Distills papers, SOTA models, and repos through `argon` (Researcher via NVIDIA NIM / Token Harbor, with Local TCB fallback) into `out/research_dossier.json` and feeds insights directly into `neon` (Blueprint Planner) and the Code Factory.
 
-2. **Full Code-Synthesizing Swarm Sort (`factory`)**
-   - Spawns $N$ isolated runnable AI model projects (**Python** or **Rust**), evolves their source files pairwise via **NVIDIA NIM + Token Harbor** (with local code-evolution fallback), gates every candidate under an **Immutable Tier-0 Code Critic** (static safety filter → compile/syntax check → unit tests → real Train/Val execution → strict no-regression score), bubbles Rank `#0` upward, and exports a standalone runnable package (`model.py`/`src/model.rs`, trained checkpoint, `infer.py`, `metrics.json`, `lineage.json`, `README.md`).
+2. **Public Dataset Discovery & Auto-Loader (`fetch-data`, `--auto-data`, `--hf-dataset`)** — [src/data_hub.rs](src/data_hub.rs)
+   - Streams real open tabular & text datasets directly from **Hugging Face Datasets Server** (`datasets-server.huggingface.co`) into local cached `.csv` or `.txt` files (`out/datasets/`).
+   - Enforces Tier-0 data hygiene: skips gated datasets, drops monotonic leakage ID columns (`Id`, `id`, `index`), fits z-score normalization strictly on the Train split, and verifies every file through `Dataset::from_csv` or `TextCorpus::from_file`.
 
-3. **Request-Driven Unified Blueprint Planner (`--request "..."`)**
-   - Translates plain-English requests into the right engine (`mlp`, `moe`, `conv1d`, `transformer`, or `factory`) using `neon` (Architect) with deterministic local fallback.
+3. **Native Multi-Architecture Builder + Inference (`build`, `predict`, `generate`)**
+   - **MLP (`--arch mlp`)**, **Mixture-of-Experts (`--arch moe`)**, **1D ConvNet (`--arch conv1d`)**, and **Causal Self-Attention Transformer LM (`--arch transformer`)** with exact analytical Adam backprop, dynamic width/depth/expert/filter/block growth, IEEE-754 mantissa bit-sensitivity scan & refinement, JSON checkpoint export/reload, and live `predict` / `generate` inference.
+
+4. **Code-Synthesizing Swarm Sort Factory (`factory`)** — [src/factory.rs](src/factory.rs)
+   - Evolves standalone runnable **Python** or **Rust** AI model projects under an immutable Tier-0 Code Critic (static safety filter → compile/syntax → unit tests → real Train/Val execution → strict no-regression ranking).
+
+*(On hold by design until blueprint alignment: GPU / Kaggle Training Bridge.)*
 
 ## Quick Start
 
 ```bash
-# Run all unit, finite-difference gradient, JSON round-trip, safety, and factory tests
+# Run all 23 unit, gradient, safety, research, data-hub, and factory tests
 cargo test
 
-# Verify live NVIDIA NIM + Token Harbor connectivity
-cargo run --release -- probe
+# 1. Run standalone Live World Research on any AI topic
+cargo run --release -- research --request "mixture of experts medical heart failure diagnosis"
 
-# 1. Build a native MoE model from a natural-language request + run live prediction
-cargo run --release -- build --request "build an MoE neural model for 5-bit parity logic" --export out/moe.json
-cargo run --release -- predict --model out/moe.json --input "1,-1,1,-1,1"
+# 2. Full pipeline: Live Research + Auto Public HF Dataset + MoE Swarm Sort + Export
+cargo run --release -- build \
+  --request "build an MoE model for heart failure medical diagnosis" \
+  --live-research --auto-data --export out/heart_moe.json
 
-# 2. Build a native 1D ConvNet for waveforms
-cargo run --release -- build --request "build a 1D conv signal classifier" --export out/conv.json
+# 3. Full pipeline: Live Research + Public HF TinyStories + Causal Transformer LM + Generate
+cargo run --release -- build \
+  --request "build a tiny transformer language model for short stories" \
+  --live-research --auto-data --max-rows 40 --export out/stories_lm.json
+cargo run --release -- generate --model out/stories_lm.json --prompt "Once upon a " --tokens 100
 
-# 3. Build a native Causal Transformer Language Model + generate text
-cargo run --release -- build --request "build a tiny transformer language model" --export out/lm.json
-cargo run --release -- generate --model out/lm.json --prompt "swarm " --tokens 100 --temp 0.7
+# 4. Train directly on any open Hugging Face dataset by ID (auto-drops Id leakage columns)
+cargo run --release -- build --hf-dataset scikit-learn/iris --arch mlp --export out/iris_mlp.json
+cargo run --release -- predict --model out/iris_mlp.json --input "5.1,3.5,1.4,0.2"
 
-# 4. Build a tabular model from your own CSV file
-cargo run --release -- build --request "build a tabular classifier" --data my_data.csv --export out/csv_model.json
-
-# 5. Run the Code-Synthesizing Swarm Sort Factory (standalone Python or Rust project)
-cargo run --release -- factory --request "build a deep residual classifier in python" --lang python --out-dir out/my_py_model
-cargo run --release -- factory --request "build a fast residual classifier in rust" --lang rust --out-dir out/my_rs_model
+# 5. Synthesize a standalone Python or Rust AI model project informed by live research
+cargo run --release -- factory \
+  --request "build a residual clinical risk classifier in python" \
+  --live-research --auto-data --lang python --out-dir out/clinical_factory
 ```
 
 ## Two-Provider + Local Elemental Swarm Routing
 
-API keys are loaded exclusively from environment variables or gitignored `.env` (see `.env.example`) and passed to `curl` via stdin (`--config -`). Per-route circuit breakers fail over automatically across providers without disabling healthy routes, and `--offline` runs 100% locally on deterministic Rust TCB.
-
-| Agent | Role | Primary Route | Failover Chain |
-| --- | --- | --- | --- |
-| `neon` | Architect | `nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` | `nemotron-3.5-super-vl-120b-a12b` → `deepseek-v4.1-flash:free` → `local-tcb` |
-| `carbon` | Fast Builder | `token-harbor/deepseek-v4.1-flash:free` | `nemotron-3.5-lightning-30b-a3b` → `deepseek-v4-flash:free` → `local-tcb` |
-| `argon` | Bit Researcher | `nvidia-nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | `nemotron-3.5-super-vl-120b-a12b` → `deepseek-v4.1-flash:free` → `local-tcb` |
-| `hydrogen` | Read-Only Auditor | `token-harbor/mimo-v2.6-flash:free` | `nemotron-3.5-bolt-e4b` → `mimo-v2.5:free` → `local-tcb` |
-| `helium` | Read-Only Scout | `nvidia-nim/nvidia/nemotron-3.5-bolt-e4b` | `mimo-v2.5:free` → `local-tcb` |
-| `lithium` | Optimizer Tuner | `token-harbor/deepseek-v4-flash:free` | `nemotron-3.5-lightning-30b-a3b` → `local-tcb` |
-| `boron` | Pairwise Graft | `nvidia-nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | `deepseek-v4.1-flash:free` → `local-tcb` |
-| `silicon` | Low-Bit Specialist | `nvidia-nim/nvidia/nemotron-3.5-lightning-30b-a3b` | `mimo-v2.6-flash:free` → `local-tcb` |
+API keys are loaded exclusively from environment variables or gitignored `.env` (see `.env.example`) and passed to `curl` via stdin (`--config -`). Use `--offline` for 100% local deterministic execution.

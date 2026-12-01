@@ -123,6 +123,7 @@ pub struct FactoryRunResult {
 
 pub struct SwarmFactoryEngine {
     pub request: String,
+    pub research_brief: Option<String>,
     pub lang: FactoryLang,
     pub data_csv: Option<String>,
     pub swarm_size: usize,
@@ -204,6 +205,7 @@ impl SwarmFactoryEngine {
                     offset,
                     self.lang,
                     &self.request,
+                    self.research_brief.as_deref(),
                     &work_root,
                     &roster,
                     pool,
@@ -279,7 +281,7 @@ impl SwarmFactoryEngine {
                  **Request:** {}\n\n\
                  **Built Architecture:** `{}` (`{}` params)\n\
                  **Held-Out Test:** `{:.1}%` accuracy | `{:.4}` loss\n\n\
-                 ## Run & Infer\n```bash\ncargo test\ncargo run --release -- --mode test\ncargo run --release -- --predict \"0.25,-0.50\"\n```\n",
+                 ## Run & Infer\n```bash\ncargo test\ncargo run --release -- --mode test\ncargo run --release -- --predict-sample\n```\n",
                 self.request,
                 champion_test.arch_desc,
                 champion_test.param_count,
@@ -310,6 +312,7 @@ fn run_factory_phase_parallel(
     offset: usize,
     lang: FactoryLang,
     request: &str,
+    research_brief: Option<&str>,
     work_root: &Path,
     roster: &SwarmRoster,
     pool: &ProviderPool,
@@ -332,7 +335,18 @@ fn run_factory_phase_parallel(
             handles.push(scope.spawn(move || {
                 let mut rng = Rng::new(p_seed);
                 run_factory_pair_step(
-                    left_slot, right_slot, left, right, lang, request, work_root, roster, pool, pass, &mut rng,
+                    left_slot,
+                    right_slot,
+                    left,
+                    right,
+                    lang,
+                    request,
+                    research_brief,
+                    work_root,
+                    roster,
+                    pool,
+                    pass,
+                    &mut rng,
                 )
             }));
         }
@@ -348,6 +362,7 @@ fn run_factory_pair_step(
     right: &mut CodeSlot,
     lang: FactoryLang,
     request: &str,
+    research_brief: Option<&str>,
     work_root: &Path,
     roster: &SwarmRoster,
     pool: &ProviderPool,
@@ -382,9 +397,13 @@ fn run_factory_pair_step(
             FactoryLang::Python => "model.py",
             FactoryLang::Rust => "src/model.rs",
         };
+        let research_line = research_brief
+            .map(|b| format!("Live world research brief: {b}\n"))
+            .unwrap_or_default();
         let sys = format!(
             "You are Swarm Sort specialist '{}' ({}) improving `{filename}` for an AI model builder.\n\
              User request: \"{request}\".\n\
+             {research_line}\
              STRICT RULES:\n\
              - Return ONLY the complete, self-contained replacement `{filename}` inside a single code block.\n\
              - Preserve the exact public API, class/struct names, and method signatures.\n\
@@ -1566,6 +1585,7 @@ mod tests {
         let pool = ProviderPool::from_env(false, None, 10);
         let engine = SwarmFactoryEngine {
             request: "build a nonlinear spiral classifier in python".to_string(),
+            research_brief: None,
             lang: FactoryLang::Python,
             data_csv: None,
             swarm_size: 2,
@@ -1589,6 +1609,7 @@ mod tests {
         let pool = ProviderPool::from_env(false, None, 10);
         let engine = SwarmFactoryEngine {
             request: "build a fast residual spiral classifier in rust".to_string(),
+            research_brief: None,
             lang: FactoryLang::Rust,
             data_csv: None,
             swarm_size: 2,
