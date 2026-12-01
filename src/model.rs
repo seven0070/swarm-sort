@@ -2304,6 +2304,372 @@ impl NeuralModel {
         Ok(())
     }
 
+    /// Computes pure data-loss analytical gradients flattened in exact [`flatten_params`] order,
+    /// supporting optional per-sample curriculum weights and label smoothing `eps in [0.0, 0.25]`.
+    /// Returns `(avg_data_loss, flat_grads, is_weight_mask)` where `is_weight_mask[i]` is `true`
+    /// for weight matrices and `false` for biases (allowing decoupled AdamW / L2 decay on weights only).
+    pub fn compute_flat_loss_and_grads_smoothed(
+        &self,
+        samples: &[Sample],
+        sample_weights: Option<&[f64]>,
+        label_smoothing: f64,
+    ) -> (f64, Vec<f64>, Vec<bool>) {
+        let total_params = self.param_count();
+        let mut is_weight = Vec::with_capacity(total_params);
+        for layer in &self.layers {
+            is_weight.extend(std::iter::repeat_n(true, layer.weights.len()));
+            is_weight.extend(std::iter::repeat_n(false, layer.biases.len()));
+        }
+        if let Some(m) = &self.moe {
+            is_weight.extend(std::iter::repeat_n(true, m.gate_w.len()));
+            is_weight.extend(std::iter::repeat_n(false, m.gate_b.len()));
+            for e in 0..m.num_experts {
+                is_weight.extend(std::iter::repeat_n(true, m.expert_w[e].len()));
+                is_weight.extend(std::iter::repeat_n(false, m.expert_b[e].len()));
+            }
+        }
+        if let Some(c) = &self.conv1d {
+            is_weight.extend(std::iter::repeat_n(true, c.weights.len()));
+            is_weight.extend(std::iter::repeat_n(false, c.biases.len()));
+        }
+
+        let mut flat_grads = vec![0.0; total_params];
+        if samples.is_empty() || total_params == 0 || self.num_classes == 0 {
+            return (0.0, flat_grads, is_weight);
+        }
+
+        let num_layers = self.layers.len();
+        let mut grads: Vec<LayerGrads> = self
+            .layers
+            .iter()
+            .map(|l| LayerGrads {
+                d_w: vec![0.0; l.weights.len()],
+                d_b: vec![0.0; l.biases.len()],
+            })
+            .collect();
+        let mut moe_grads = self.moe.as_ref().map(|m| MoeGrads {
+            d_gw: vec![0.0; m.gate_w.len()],
+            d_gb: vec![0.0; m.gate_b.len()],
+            d_ew: m.expert_w.iter().map(|v| vec![0.0; v.len()]).collect(),
+            d_eb: m.expert_b.iter().map(|v| vec![0.0; v.len()]).collect(),
+        });
+        let mut conv_grads = self.conv1d.as_ref().map(|c| Conv1dGrads {
+            d_w: vec![0.0; c.weights.len()],
+            d_b: vec![0.0; c.biases.len()],
+        });
+
+        let eps = if label_smoothing.is_finite() {
+            label_smoothing.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let k_f = self.num_classes as f64;
+        let smooth_other = eps / k_f;
+        let smooth_true = (1.0 - eps) + smooth_other;
+
+        let mut weight_sum = 0.0;
+        let mut loss_sum = 0.0;
+
+        for (s_idx, sample) in samples.iter().enumerate() {
+            if sample.label >= self.num_classes || sample.features.len() < self.input_dim {
+                continue;
+            }
+            let raw_sw = sample_weights.and_then(|w| w.get(s_idx).copied()).unwrap_or(1.0);
+            let sw = if raw_sw.is_finite() && raw_sw > 0.0 {
+                raw_sw
+            } else {
+                0.0
+            };
+            if sw == 0.0 {
+                continue;
+            }
+            weight_sum += sw;
+
+            let mut moe_cache = None;
+            let mut conv_cache = None;
+            let mut current = if let Some(m) = &self.moe {
+                let (out, c) = m.forward(&sample.features);
+                moe_cache = Some(c);
+                out
+            } else if let Some(conv) = &self.conv1d {
+                let (out, c) = conv.forward(&sample.features);
+                conv_cache = Some(c);
+                out
+            } else {
+                sample.features.clone()
+            };
+
+            let mut inputs: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
+            let mut pre_acts: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
+            for layer in &self.layers {
+                inputs.push(current.clone());
+                let (pre, out) = layer.forward(&current);
+                pre_acts.push(pre);
+                current = out;
+            }
+
+            let probs = softmax(&current);
+            let mut sample_loss = 0.0;
+            let mut grad_out = vec![0.0; probs.len()];
+            for (c_idx, &p) in probs.iter().enumerate() {
+                let target = if c_idx == sample.label {
+                    smooth_true
+                } else {
+                    smooth_other
+                };
+                sample_loss += -target * p.max(1e-12).ln();
+                grad_out[c_idx] = (p - target) * sw;
+            }
+            loss_sum += sw * sample_loss;
+
+            for l_idx in (0..num_layers).rev() {
+                let layer = &self.layers[l_idx];
+                let x = &inputs[l_idx];
+                let pre = &pre_acts[l_idx];
+
+                let mut delta = vec![0.0; layer.out_dim];
+                for o in 0..layer.out_dim {
+                    delta[o] = grad_out[o] * layer.activation.deriv(pre[o]);
+                }
+
+                let lg = &mut grads[l_idx];
+                for o in 0..layer.out_dim {
+                    let d = delta[o];
+                    lg.d_b[o] += d;
+                    let row_offset = o * layer.in_dim;
+                    for i in 0..layer.in_dim {
+                        lg.d_w[row_offset + i] += d * x[i];
+                    }
+                }
+
+                let need_grad_in = l_idx > 0 || self.moe.is_some() || self.conv1d.is_some();
+                if need_grad_in {
+                    let mut grad_in = vec![0.0; layer.in_dim];
+                    for o in 0..layer.out_dim {
+                        let d = delta[o];
+                        let row_offset = o * layer.in_dim;
+                        for i in 0..layer.in_dim {
+                            grad_in[i] += layer.weights[row_offset + i] * d;
+                        }
+                    }
+                    if layer.residual && layer.in_dim == layer.out_dim {
+                        for i in 0..layer.in_dim {
+                            grad_in[i] += grad_out[i];
+                        }
+                    }
+                    grad_out = grad_in;
+                }
+            }
+
+            if let (Some(m), Some(mc), Some(mg)) = (&self.moe, &moe_cache, &mut moe_grads) {
+                m.backward_accumulate(&sample.features, mc, &grad_out, mg);
+            }
+            if let (Some(conv), Some(cc), Some(cg)) = (&self.conv1d, &conv_cache, &mut conv_grads) {
+                conv.backward_accumulate(&sample.features, cc, &grad_out, cg);
+            }
+        }
+
+        let inv_w = 1.0 / weight_sum.max(1e-12);
+        let mut off = 0usize;
+        for lg in &grads {
+            for &g in &lg.d_w {
+                flat_grads[off] = g * inv_w;
+                off += 1;
+            }
+            for &g in &lg.d_b {
+                flat_grads[off] = g * inv_w;
+                off += 1;
+            }
+        }
+        if let Some(mg) = &moe_grads {
+            for &g in &mg.d_gw {
+                flat_grads[off] = g * inv_w;
+                off += 1;
+            }
+            for &g in &mg.d_gb {
+                flat_grads[off] = g * inv_w;
+                off += 1;
+            }
+            for e in 0..mg.d_ew.len() {
+                for &g in &mg.d_ew[e] {
+                    flat_grads[off] = g * inv_w;
+                    off += 1;
+                }
+                for &g in &mg.d_eb[e] {
+                    flat_grads[off] = g * inv_w;
+                    off += 1;
+                }
+            }
+        }
+        if let Some(cg) = &conv_grads {
+            for &g in &cg.d_w {
+                flat_grads[off] = g * inv_w;
+                off += 1;
+            }
+            for &g in &cg.d_b {
+                flat_grads[off] = g * inv_w;
+                off += 1;
+            }
+        }
+        (loss_sum * inv_w, flat_grads, is_weight)
+    }
+
+    /// Estimates forward-pass floating-point operations (MACs * 2 + activations) per input sample.
+    pub fn estimate_flops_per_sample(&self) -> u64 {
+        let mut flops: u64 = 0;
+        if let Some(m) = &self.moe {
+            // Router projection + softmax + K expert dense projections + weighted blend.
+            let e = m.num_experts as u64;
+            let in_d = m.in_dim as u64;
+            let out_d = m.out_dim as u64;
+            flops = flops.saturating_add(2u64.saturating_mul(e).saturating_mul(in_d));
+            flops = flops.saturating_add(
+                2u64.saturating_mul(e)
+                    .saturating_mul(out_d)
+                    .saturating_mul(in_d),
+            );
+            flops = flops.saturating_add(2u64.saturating_mul(e).saturating_mul(out_d));
+        }
+        if let Some(c) = &self.conv1d {
+            let positions = c.seq_len.saturating_sub(c.kernel_size).saturating_add(1) as u64;
+            let nf = c.num_filters as u64;
+            let ks = c.kernel_size as u64;
+            flops = flops.saturating_add(
+                2u64.saturating_mul(nf)
+                    .saturating_mul(positions)
+                    .saturating_mul(ks),
+            );
+            flops = flops.saturating_add(2u64.saturating_mul(nf).saturating_mul(positions));
+        }
+        for l in &self.layers {
+            let in_d = l.in_dim as u64;
+            let out_d = l.out_dim as u64;
+            flops = flops.saturating_add(2u64.saturating_mul(in_d).saturating_mul(out_d));
+            flops = flops.saturating_add(4u64.saturating_mul(out_d));
+        }
+        flops.max(1)
+    }
+
+    /// Appends a lineage audit entry while capping total stored lineage to the most recent 64 entries
+    /// so multi-thousand-generation runs never bloat serialized model JSON.
+    pub fn push_lineage(&mut self, entry: String) {
+        const MAX_LINEAGE_ENTRIES: usize = 64;
+        if self.lineage.len() >= MAX_LINEAGE_ENTRIES {
+            let drop_n = self.lineage.len() - MAX_LINEAGE_ENTRIES + 1;
+            self.lineage.drain(0..drop_n);
+        }
+        self.lineage.push(entry);
+    }
+
+    /// Returns approximate in-memory footprint in bytes for all trainable `f64` parameters.
+    pub fn memory_bytes(&self) -> usize {
+        self.param_count().saturating_mul(std::mem::size_of::<f64>())
+    }
+
+    /// Dynamically adds a new routed expert if `self.moe` is present (capped at 8 experts).
+    pub fn add_moe_expert(&mut self, rng: &mut Rng) -> bool {
+        if let Some(m) = &mut self.moe {
+            if m.add_expert(rng) {
+                let n = m.num_experts;
+                self.push_lineage(format!("add_moe_expert(E={n})"));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Magnitude-prunes the smallest `ratio` fraction of weights across layers/frontends to `0.0`.
+    /// Returns the number of weights zeroed (never prunes biases or more than 50% of weights).
+    pub fn prune_small_weights(&mut self, ratio: f64) -> usize {
+        let frac = if ratio.is_finite() {
+            ratio.clamp(0.0, 0.50)
+        } else {
+            0.0
+        };
+        if frac <= 0.0 {
+            return 0;
+        }
+        let mut mags: Vec<f64> = Vec::new();
+        for l in &self.layers {
+            mags.extend(l.weights.iter().map(|w| w.abs()).filter(|&a| a > 0.0));
+        }
+        if let Some(m) = &self.moe {
+            for e in &m.expert_w {
+                mags.extend(e.iter().map(|w| w.abs()).filter(|&a| a > 0.0));
+            }
+        }
+        if let Some(c) = &self.conv1d {
+            mags.extend(c.weights.iter().map(|w| w.abs()).filter(|&a| a > 0.0));
+        }
+        if mags.len() < 4 {
+            return 0;
+        }
+        mags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let cut_idx = ((mags.len() as f64) * frac).floor() as usize;
+        let thresh = mags[cut_idx.min(mags.len() - 1)];
+        let mut pruned = 0usize;
+        for l in &mut self.layers {
+            for w in &mut l.weights {
+                if *w != 0.0 && w.abs() <= thresh {
+                    *w = 0.0;
+                    pruned += 1;
+                }
+            }
+        }
+        if let Some(m) = &mut self.moe {
+            for e in &mut m.expert_w {
+                for w in e.iter_mut() {
+                    if *w != 0.0 && w.abs() <= thresh {
+                        *w = 0.0;
+                        pruned += 1;
+                    }
+                }
+            }
+        }
+        if let Some(c) = &mut self.conv1d {
+            for w in &mut c.weights {
+                if *w != 0.0 && w.abs() <= thresh {
+                    *w = 0.0;
+                    pruned += 1;
+                }
+            }
+        }
+        if pruned > 0 {
+            self.push_lineage(format!("prune_weights(n={pruned},r={frac:.2})"));
+        }
+        pruned
+    }
+
+    /// Applies bounded zero-mean Gaussian weight perturbation for saddle-point escape.
+    pub fn perturb_weights(&mut self, sigma: f64, rng: &mut Rng) {
+        let s = if sigma.is_finite() {
+            sigma.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        if s <= 0.0 {
+            return;
+        }
+        for l in &mut self.layers {
+            for w in &mut l.weights {
+                *w += rng.normal() * s;
+            }
+        }
+        if let Some(m) = &mut self.moe {
+            for e in &mut m.expert_w {
+                for w in e.iter_mut() {
+                    *w += rng.normal() * s;
+                }
+            }
+        }
+        if let Some(c) = &mut self.conv1d {
+            for w in &mut c.weights {
+                *w += rng.normal() * s;
+            }
+        }
+        self.push_lineage(format!("perturb(sigma={s:.3})"));
+    }
+
     /// Computes the exact **Empirical Fisher Information Diagonal** aligned with
     /// [`flatten_params`]:
     /// `F_i = (1/N) * sum_n (d log p(y_n | x_n) / d theta_i)^2`
@@ -2960,9 +3326,11 @@ impl NeuralModel {
             out.push_str("  },\n");
         }
 
+        let lineage_start = self.lineage.len().saturating_sub(64);
+        let lineage_slice = &self.lineage[lineage_start..];
         out.push_str("  \"lineage\": [\n");
-        for (i, entry) in self.lineage.iter().enumerate() {
-            let comma = if i + 1 < self.lineage.len() { "," } else { "" };
+        for (i, entry) in lineage_slice.iter().enumerate() {
+            let comma = if i + 1 < lineage_slice.len() { "," } else { "" };
             out.push_str(&format!("    \"{}\"{comma}\n", escape_str(entry)));
         }
         out.push_str("  ],\n");
@@ -3282,7 +3650,11 @@ impl NeuralModel {
         } else {
             vec![1.0; input_dim]
         };
-        let lineage = extract_json_string_array(raw, "\"lineage\"").unwrap_or_default();
+        let mut lineage = extract_json_string_array(raw, "\"lineage\"").unwrap_or_default();
+        if lineage.len() > 64 {
+            let drop_n = lineage.len() - 64;
+            lineage.drain(0..drop_n);
+        }
 
         let hparams = HyperParams {
             lr: extract_json_number_for_key(raw, "lr").unwrap_or(0.025),

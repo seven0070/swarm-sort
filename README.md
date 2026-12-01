@@ -1,6 +1,25 @@
-# `swarm-sort` (v1.0.0 — Autonomous Continuously Evolving Pure-Rust AI Model-Building System)
+# `swarm-sort` (v2.0.0 — Production Autonomous Recursive Swarm & Pure-Rust AI Model-Building System)
 
-A 100% zero-dependency pure-Rust (`std`-only) **Autonomous Recursive AI Model-Building System** capable of self-directed research, empirical limitation diagnosis, independent multi-domain experimentation, architectural mutation (`Mlp` / `Moe` / `Conv1d`), recursive meta-learning (`MetaEvolutionPolicy` UCB1), persistent cross-generation & multi-process knowledge retention (`--state-dir`), and strict zero-leakage independent unseen validation including **100% local Bitcoin PoW mining** — alongside **GroMo**, **NEAT**, **Avalanche EWC+Replay**, **ShinkaEvolve**, **Platonic representation alignment**, **weight-tied looped reasoning**, and the **Kaggle Cloud GPU Bridge**.
+A 100% zero-dependency, `#![forbid(unsafe_code)]` pure-Rust (`std`-only) **Production Autonomous Recursive AI Model-Building System** capable of sustained hundreds-to-thousands-of-generations evolution, zero-hardcoding procedural problem solving & arbitrary CSV ingestion, symbolic learning-algorithm discovery, dynamic evolutionary operator synthesis, cryptographic SHA-256 checkpointing & chaos failure recovery, Pareto compute/memory optimization, blind unseen transfer benchmarking, and **100% local Bitcoin Mainnet-compatible full 64-round `SHA-256d` computational architecture evolution** — alongside **GroMo**, **NEAT**, **Avalanche EWC+Replay**, **ShinkaEvolve**, **Platonic representation alignment**, **weight-tied looped reasoning**, and the **Kaggle Cloud GPU Bridge**.
+
+## What `v2.0.0` Adds
+
+1. **Production Autonomous Recursive Swarm Orchestrator (`evolve`, `src/autonomous_v2.rs`)**
+   - Scales cleanly across hundreds to thousands of generations (`--generations 1..=100_000`) with bounded rolling memory caps, adaptive Pareto compute budgeting (`--budget-ms`), automatic checkpoint cadencing (`--checkpoint-every`), and seamless multi-process resume (`--state-dir`).
+   - Preserves legacy v1.0 loop access via `swarm-sort evolve-v1` while routing `evolve` and `build --request` (`ResolvedPlan::AutonomousEvolution`) to the v2.0.0 engine strictly locally (never Kaggle).
+2. **Zero-Hardcoding Procedural Problem Generator & Blind Transfer Suite (`src/problem_gen.rs`)**
+   - Procedurally generates balanced, well-conditioned unseen classification problems of arbitrary dimension (`D in [4, 20]`, `K in [2, 5]`) across 5 mathematical concept families (`RandomTeacherMlp`, `NonlinearRadialManifold`, `ModularParityInteraction`, `ShiftedTemporalSignal`, `PiecewisePolynomial`) plus optional arbitrary user CSV ingestion (`--dataset <PATH.csv>`), using strictly train-only z-score normalization and purely data-driven `DatasetProfile` architecture selection.
+   - Evaluates end-of-run generalization on brand-new never-seen blind transfer tasks (`--blind-tasks 6`) comparing **Swarm Sort v2.0 Evolved Builder** head-to-head against a standard `Mlp + Adam` baseline strictly read-only on untouched holdouts.
+3. **Symbolic Learning Algorithm Discovery (`src/algo_synth.rs`)**
+   - Evolves complete symbolic optimizer programs combining 6 analytical gradient transforms (`AdamNormalized`, `LionSignMomentum`, `NesterovAdaptive`, `TanhClippedAdam`, `RmsPropMomentum`, `SignTrustRatio`), 3 weight-decay modes (`DecoupledAdamW`, `CoupledL2`, `SpectralScaled`), 5 LR schedules, 3 batch curricula, Lookahead synchronization, annealed SGLD noise, and label smoothing — empirically benchmarking every novel candidate head-to-head against `baseline_adam` strictly on `inner_val`.
+4. **Dynamic Evolutionary Operator Creation (`src/op_evolution.rs`)**
+   - Synthesizes and evolves multi-step composite evolutionary pipelines (`1..=4` atomic primitives: `GroMoExpand`, `InsertResidual`, `SwitchFamily`, `AddMoeExpert`, `AddConvFilter`, `SwapHiddenActivation`, `PruneSmallWeights`, `PerturbWeights`, `MantissaRefine`, `TrainWithAlgo`) using sub-pipeline crossover, mutation, UCB1-Pareto selection, and elite-protected pruning.
+5. **SHA-256 Checksummed Checkpoints, Chaos Failure Recovery & Pareto Resource Optimizer (`src/recovery.rs`)**
+   - Atomically persists every tracked ledger, library, and champion artifact under FIPS 180-4 SHA-256 manifests (`checkpoints/gen_NNNNNN/manifest.json` + `active_manifest.json`).
+   - On startup, automatically detects truncated, missing, or tampered files, preserves forensic evidence under `quarantine/incident_*`, restores the newest SHA-256-verified checkpoint, logs an immutable entry to `recovery_journal.log`, and resumes evolution without crashing.
+6. **Bitcoin Mainnet Compatibility & Full 64-Round `SHA-256d` Architecture Shootout (`btc-bench`, `src/btc_mainnet.rs`, `src/btc_arch_evolve.rs`)**
+   - Verifies 4 canonical Bitcoin Mainnet historical blocks bit-for-bit (`#0` Genesis, `#170` Satoshi→Hal Finney, `#210,000` 1st Halving, `#840,000` 4th Halving w/ BIP-320 version rolling), implements BIP-34 coinbase height encoding, pairwise Merkle roots, Stratum v1 `mining.notify`/`mining.submit`, and BIP-22 `getblocktemplate`/`submitblock` wire compatibility.
+   - Evolves and benchmarks 7 bit-exact `#![forbid(unsafe_code)]` full 64-round `SHA-256d` computational architectures (Naive scalar → Midstate → 3-round Chunk 1 precomputation + Round-61 `H7` early-abort → 4/8-lane SoA auto-vectorized SIMD → Multi-threaded 8-lane BIP-320 → `NeuralGuidedHybrid`), measuring real hashrate, speedup, energy efficiency (`J/MH`, `kH/J` via Intel RAPL or transparent `/proc/self/stat` proxy), neural inference overhead %, verified high-difficulty regtest blocks, and honest Mainnet Block #840,000 ETA mathematics.
 
 ## What `v1.0.0` Adds
 
@@ -59,15 +78,19 @@ A 100% zero-dependency pure-Rust (`std`-only) **Autonomous Recursive AI Model-Bu
 ## Quick Start
 
 ```bash
-# Run all unit & integration tests (v1.0.0 autonomous evolution, zero-leakage unseen benchmarks, persistence, GroMo, NEAT, Avalanche, ShinkaEvolve, Bitcoin PoW, Platonic & Bridge)
+# Run all unit & integration tests (v2.0.0 production autonomous engine, chaos recovery, zero-leakage, algorithm/operator synthesis, mainnet SHA-256d shootout + all v0.6-v1.0 suites)
 cargo test
 
-# 0. Run v1.0.0 Autonomous Multi-Generation Self-Evolving AI System (persists & resumes across separate runs!)
-cargo run --release -- evolve --generations 3 --difficulty-bits 12 --blocks 2 --offline --state-dir out/autonomous_swarm
-# Resume seamlessly from Gen 3 -> Gen 4 & Gen 5 reloading all persisted champions, NEAT genome, ShinkaArchive & MetaPolicy:
-cargo run --release -- evolve --generations 2 --difficulty-bits 12 --blocks 2 --offline --state-dir out/autonomous_swarm
+# 0. Run v2.0.0 Production Autonomous Recursive Swarm (hundreds/thousands of generations, SHA-256 checkpoints, blind transfer & full 64-round BTC shootout!)
+cargo run --release -- evolve --generations 100 --difficulty-bits 16 --blocks 2 --offline --state-dir out/autonomous_v2
+# Resume seamlessly across separate runs (with automatic SHA-256 corruption detection & chaos recovery) or attach any custom CSV:
+cargo run --release -- evolve --generations 100 --dataset path/to/your_data.csv --budget-ms 50 --offline --state-dir out/autonomous_v2
+# Run standalone Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout (100% safe Rust, zero unsafe):
+cargo run --release -- btc-bench --difficulty-bits 16 --blocks 2 --hashes 60000 --out-dir out/btc_bench
 # Or trigger via natural-language request (strictly guarded to local AutonomousEvolution, never Kaggle):
-cargo run --release -- build --request "Build a fully autonomous, continuously evolving AI model-building system with self-directed research, recursive self-improvement, persistent knowledge retention, and validation on unseen problems including Bitcoin mining" --offline
+cargo run --release -- build --request "Build a production-ready autonomous system that evolves new learning algorithms and evolutionary operators over hundreds or thousands of generations with failure recovery and Bitcoin mainnet compatibility" --offline
+# Legacy v1.0 loop remains available via:
+cargo run --release -- evolve-v1 --generations 3 --difficulty-bits 12 --blocks 2 --offline --state-dir out/autonomous_swarm
 
 # 0a. Run v0.9 Self-Evolving Bitcoin PoW AI Organism (100% local: GroMo + NEAT + Avalanche + ShinkaEvolve)
 cargo run --release -- btc-evolve --difficulty-bits 12 --blocks 3 --offline --out-dir out/btc_evolve_model

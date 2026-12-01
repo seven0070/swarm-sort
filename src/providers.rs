@@ -142,10 +142,8 @@ pub fn load_dotenv_if_present(path: &Path) {
             let key = k.trim();
             let val = v.trim().trim_matches('"').trim_matches('\'');
             if !key.is_empty() && !val.is_empty() && env::var_os(key).is_none() {
-                // SAFETY: called once during single-threaded CLI startup before worker threads spawn.
-                unsafe {
-                    env::set_var(key, val);
-                }
+                // Called once during single-threaded CLI startup before worker threads spawn.
+                env::set_var(key, val);
             }
         }
     }

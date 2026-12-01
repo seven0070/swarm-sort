@@ -129,11 +129,12 @@ pub fn is_btc_pow_request(text: &str) -> bool {
             || has_word("hash")
             || has_word("hashes")
             || has_word("sha256")
+            || has_word("sha256d")
             || low.contains("sha-256")
             || has_word("ethereum")
             || has_word("monero"));
 
-    let has_sha_crypt = (has_word("sha256") || low.contains("sha-256"))
+    let has_sha_crypt = (has_word("sha256") || has_word("sha256d") || low.contains("sha-256"))
         && (has_word("cryptanalysis")
             || has_word("avalanche")
             || has_word("block")
@@ -146,7 +147,7 @@ pub fn is_btc_pow_request(text: &str) -> bool {
     direct_block || has_mine_crypto || has_sha_crypt
 }
 
-/// Returns `true` when a plain-English request asks for the v1.0.0 fully autonomous,
+/// Returns `true` when a plain-English request asks for the v1.0.0/v2.0.0 fully autonomous,
 /// continuously evolving recursive AI system across generations & unseen problems.
 /// Always stays strictly local-only (NEVER routed to Kaggle).
 pub fn is_autonomous_evolution_request(text: &str) -> bool {
@@ -155,7 +156,8 @@ pub fn is_autonomous_evolution_request(text: &str) -> bool {
         || low.contains("continuous evolution")
         || low.contains("recursive self-improvement")
         || low.contains("self-directed research")
-        || low.contains("persistent knowledge retention");
+        || low.contains("persistent knowledge retention")
+        || low.contains("hundreds or thousands of generations");
     if direct_trigger {
         return true;
     }
@@ -169,6 +171,11 @@ pub fn is_autonomous_evolution_request(text: &str) -> bool {
         low.contains("successive generation") || low.contains("multi-generation"),
         low.contains("unseen problems") || low.contains("unseen benchmark"),
         low.contains("fully autonomous") || low.contains("autonomous model-building"),
+        low.contains("production-ready") || low.contains("production ready"),
+        low.contains("learning algorithms"),
+        low.contains("evolutionary operators"),
+        low.contains("failure recovery"),
+        low.contains("mainnet compatibility"),
     ];
     signals.iter().filter(|&&b| b).count() >= 2
 }
@@ -198,7 +205,7 @@ pub fn plan_blueprint(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    // Hard Tier-0 Safety Guard (v1.0.0): Fully autonomous multi-generation evolving systems
+    // Hard Tier-0 Safety Guard (v2.0.0): Fully autonomous multi-generation evolving systems
     // (including those validating on unseen problems / Bitcoin mining) run strictly locally
     // via `ResolvedPlan::AutonomousEvolution` and are NEVER routed to Kaggle GPUs.
     if is_autonomous_evolution_request(request) {
@@ -206,7 +213,7 @@ pub fn plan_blueprint(
             request: request.to_string(),
             plan: ResolvedPlan::AutonomousEvolution,
             planned_by: "local-tcb-guard".to_string(),
-            rationale: "Local-only v1.0.0 Autonomous Continuously Evolving Recursive AI System (self-directed research, GroMo/NEAT/Avalanche/ShinkaEvolve/SwarmSort mutation, persistent knowledge ledger, zero-leakage unseen validation including Bitcoin mining; never routed to Kaggle)".to_string(),
+            rationale: "Local-only v2.0.0 Production Autonomous Continuously Evolving Recursive AI System (zero-hardcoding procedural problems, symbolic learning algorithm discovery, dynamic evolutionary operator creation, SHA-256 failure recovery, blind unseen transfer, and full 64-round mainnet-compatible Bitcoin SHA-256d architecture shootout; never routed to Kaggle)".to_string(),
         };
     }
 
@@ -614,6 +621,8 @@ mod tests {
             "nonce mining",
             "nonce search",
             "mine sha256 blocks",
+            "mine sha256d blocks",
+            "sha256d header cryptanalysis",
             "sha-256 miner",
             "train a pow classifier",
             "gpu pow solver",
@@ -687,6 +696,27 @@ mod tests {
             assert!(
                 matches!(bp.plan, ResolvedPlan::AutonomousEvolution),
                 "expected local AutonomousEvolution for '{req}', got {:?}",
+                bp.plan
+            );
+        }
+
+        let v2_prompts = [
+            "Build a production-ready autonomous system that evolves new learning algorithms and evolutionary operators over hundreds or thousands of generations with failure recovery and Bitcoin mainnet compatibility",
+            "Run a production-ready system with automatic failure recovery and mainnet compatibility on kaggle t4 gpu",
+        ];
+        for req in v2_prompts {
+            let bp = plan_blueprint(
+                req,
+                None,
+                BuildBackend::Kaggle,
+                RequestedArch::Auto,
+                None,
+                None,
+                &pool,
+            );
+            assert!(
+                matches!(bp.plan, ResolvedPlan::AutonomousEvolution),
+                "expected local AutonomousEvolution for v2.0 prompt '{req}', got {:?}",
                 bp.plan
             );
         }
