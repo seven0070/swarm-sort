@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use swarm_sort::btc_evolve::{run_btc_evolve_organism, BtcEvolveConfig};
 use swarm_sort::btc_pow::{run_btc_pow_pipeline, BtcPowConfig};
 use swarm_sort::data_hub::{
     auto_discover_and_fetch_dataset, auto_discover_kaggle_dataset_ref, fetch_hf_dataset_to_local,
@@ -31,6 +32,7 @@ use swarm_sort::transformer::{SwarmSortLmEngine, TransformerLm};
 enum CommandMode {
     Build,
     BtcPow,
+    BtcEvolve,
     Predict,
     Generate,
     QuantBench,
@@ -102,6 +104,11 @@ struct CliArgs {
     difficulty_bits: u32,
     btc_blocks: usize,
     btc_samples: usize,
+    // v0.9 Self-Evolving Bitcoin PoW AI Organism options (NEAT + GroMo + Avalanche + ShinkaEvolve)
+    neat_gens: usize,
+    gromo_steps: usize,
+    shinka_iters: usize,
+    shinka_islands: usize,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -117,6 +124,10 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "btc-pow" | "btc" | "pow" => {
                 mode = CommandMode::BtcPow;
+                i = 1;
+            }
+            "btc-evolve" | "evolve-btc" | "btc-organism" => {
+                mode = CommandMode::BtcEvolve;
                 i = 1;
             }
             "predict" | "infer" => {
@@ -230,6 +241,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut difficulty_bits = 12u32;
     let mut btc_blocks = 3usize;
     let mut btc_samples = 600usize;
+    let mut btc_samples_explicit = false;
+    let mut neat_gens = 8usize;
+    let mut gromo_steps = 2usize;
+    let mut shinka_iters = 8usize;
+    let mut shinka_islands = 2usize;
 
     // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
     if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
@@ -496,6 +512,39 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --samples '{v}'"))?
                     .max(40);
+                btc_samples_explicit = true;
+            }
+            "--neat-gens" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--neat-gens requires a number")?;
+                neat_gens = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --neat-gens '{v}'"))?
+                    .max(2);
+            }
+            "--gromo-steps" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--gromo-steps requires a number")?;
+                gromo_steps = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --gromo-steps '{v}'"))?
+                    .max(1);
+            }
+            "--shinka-iters" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--shinka-iters requires a number")?;
+                shinka_iters = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --shinka-iters '{v}'"))?
+                    .max(2);
+            }
+            "--islands" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--islands requires a number in 1..=8")?;
+                shinka_islands = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --islands '{v}'"))?
+                    .clamp(1, 8);
             }
             "-v" | "--verbose" => verbose = true,
             unknown => return Err(format!("unknown argument '{unknown}' (try --help)")),
@@ -511,6 +560,14 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     if matches!(mode, CommandMode::BtcPow) && !out_dir_explicit {
         out_dir = "out/btc_pow_model".to_string();
+    }
+    if matches!(mode, CommandMode::BtcEvolve) {
+        if !out_dir_explicit {
+            out_dir = "out/btc_evolve_model".to_string();
+        }
+        if !btc_samples_explicit {
+            btc_samples = 400;
+        }
     }
 
     Ok(CliArgs {
@@ -564,15 +621,20 @@ fn parse_args() -> Result<CliArgs, String> {
         difficulty_bits,
         btc_blocks,
         btc_samples,
+        neat_gens,
+        gromo_steps,
+        shinka_iters,
+        shinka_islands,
     })
 }
 
 fn print_help() {
     println!(
-        "swarm-sort v0.8 — Autonomous Bitcoin PoW Explorer, Platonic Reasoning Core, Live-Researched AI Model Builder & Kaggle GPU Bridge (Rust)\n\
+        "swarm-sort v0.9 — Self-Evolving Bitcoin PoW AI Organism (GroMo + NEAT + Avalanche + ShinkaEvolve), Platonic Reasoning Core, Frontier Inference & Kaggle GPU Bridge (Rust)\n\
          \n\
          SUBCOMMANDS:\n\
            build           Plan & build an AI model from --request / --data / --auto-data (default)\n\
+           btc-evolve      Run local-only v0.9 Self-Evolving Bitcoin PoW AI Organism (NEAT + GroMo + Avalanche + ShinkaEvolve)\n\
            btc-pow         Run local-only Bitcoin PoW Header/Nonce Explorer & Reduced-Round SHA-256 Neural Cryptanalysis\n\
            reason          Run Weight-Tied Looped Small Reasoning Core + Entropy-Gated Tool/Knowledge Runtime\n\
            platonic-bench  Benchmark Platonic Representation Alignment (Linear CKA, Mutual k-NN, Student vs Teacher)\n\
@@ -588,11 +650,15 @@ fn print_help() {
            factory         Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
            probe           Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
          \n\
-         BITCOIN POW EXPLORER & CRYPTANALYSIS FLAGS (v0.8, 100% local):\n\
+         SELF-EVOLVING BITCOIN POW ORGANISM FLAGS (v0.9, 100% local):\n\
+           --neat-gens <N>                         NEAT structural neuroevolution generations (default: 8)\n\
+           --gromo-steps <N>                       GroMo SVD dynamic neural growth steps (default: 2)\n\
+           --shinka-iters <N>                      ShinkaEvolve policy self-improvement iterations (default: 8)\n\
+           --islands <N>                           ShinkaEvolve multi-island archive count, 1..=8 (default: 2)\n\
            --difficulty-bits <N>                   Leading-zero difficulty bits per block, clamped 4..=20 (default: 12)\n\
            --blocks <N>                            Number of autonomous candidate block headers to mine (default: 3)\n\
-           --samples <N>                           Balanced 50/50 dataset size per Avalanche Ladder rung (default: 600)\n\
-           --out-dir <DIR>                         Output directory for models & benchmark JSON (default: out/btc_pow_model)\n\
+           --samples <N>                           Balanced 50/50 dataset size per experience / rung (default: 400 btc-evolve / 600 btc-pow)\n\
+           --out-dir <DIR>                         Output directory for exported artifacts (default: out/btc_evolve_model / out/btc_pow_model)\n\
          \n\
          PLATONIC REASONING CORE FLAGS (v0.7):\n\
            --loops <N>                             Weight-tied latent thinking loops for `reason` (default: 4)\n\
@@ -1514,6 +1580,231 @@ fn run_btc_pow_cmd(
     Ok(())
 }
 
+fn run_btc_evolve_cmd(
+    existing_dossier: Option<&ResearchDossier>,
+    args: &CliArgs,
+    pool: &ProviderPool,
+) -> Result<(), String> {
+    let out_dir = if args.out_dir_explicit {
+        args.out_dir.clone()
+    } else {
+        "out/btc_evolve_model".to_string()
+    };
+
+    if let Some(d) = existing_dossier {
+        let dossier_path = format!("{out_dir}/research_dossier.json");
+        write_artifact_file(&dossier_path, &d.to_json(), "research dossier");
+    } else if args.live_research && !args.offline {
+        let q = args
+            .request
+            .as_deref()
+            .unwrap_or("GroMo NEAT Avalanche continual learning ShinkaEvolve Bitcoin SHA-256");
+        let dossier = run_live_research(q, pool, args.timeout_secs);
+        print_research_dossier(&dossier);
+        let dossier_path = format!("{out_dir}/research_dossier.json");
+        write_artifact_file(&dossier_path, &dossier.to_json(), "research dossier");
+    }
+
+    let cfg = BtcEvolveConfig {
+        difficulty_bits: args.difficulty_bits.clamp(4, 20),
+        num_blocks: args.btc_blocks.max(1),
+        neat_gens: args.neat_gens.max(2),
+        gromo_steps: args.gromo_steps.max(1),
+        shinka_iters: args.shinka_iters.max(2),
+        islands: args.shinka_islands.clamp(1, 8),
+        n_samples: args.btc_samples.max(80),
+        seed: args.seed,
+    };
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v0.9 — Self-Evolving Bitcoin PoW AI Organism");
+    println!("  (GroMo + NEAT + Avalanche EWC/Replay + ShinkaEvolve | 100% Local Rust)");
+    println!("==========================================================================");
+    println!(
+        "  Config:   diff={} bits | blocks={} | samples={} | neat_gens={} | gromo_steps={} | shinka_iters={} | islands={} | seed={}",
+        cfg.difficulty_bits,
+        cfg.num_blocks,
+        cfg.n_samples,
+        cfg.neat_gens,
+        cfg.gromo_steps,
+        cfg.shinka_iters,
+        cfg.islands,
+        cfg.seed
+    );
+    println!("--------------------------------------------------------------------------");
+
+    let out = run_btc_evolve_organism(&cfg, pool);
+    let rep = &out.report;
+
+    println!(
+        "  [0. Genesis Block #0 Tier-0 Check] {} | lz={} bits (target=32) | {}",
+        if rep.genesis_verified { "PASS" } else { "FAIL" },
+        rep.genesis_leading_zero_bits,
+        rep.genesis_hash
+    );
+
+    println!("\n  [1. NEAT Structural Neuroevolution (neat-python)]");
+    println!(
+        "    Species Peak : {} | Global Innovations: {} | Hidden Nodes: {} | Enabled Conns: {}",
+        rep.neat.peak_species_count,
+        rep.neat.total_innovations,
+        rep.neat.champion.hidden_node_count(),
+        rep.neat.champion.enabled_connection_count()
+    );
+    println!(
+        "    Val Fitness  : Gen0 {:.4} ({:.1}% acc) -> Champion {:.4} ({:.1}% acc, loss={:.4})",
+        rep.neat.gen0_val_fitness,
+        rep.neat.gen0_val_acc * 100.0,
+        rep.neat.final_val_fitness,
+        rep.neat.final_val_acc * 100.0,
+        rep.neat.final_val_loss
+    );
+    let mut ranked_bits: Vec<(usize, f64)> = rep
+        .neat
+        .active_input_importance
+        .iter()
+        .copied()
+        .enumerate()
+        .collect();
+    ranked_bits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let top_bits: Vec<String> = ranked_bits
+        .iter()
+        .take(5)
+        .map(|(idx, w)| format!("f{idx}({:.2})", w))
+        .collect();
+    println!("    Top 5 Active Bits : {}", top_bits.join(", "));
+
+    println!("\n  [2. GroMo Dynamic Neural Growth (growingnet/gromo)]");
+    println!(
+        "    Architecture : {} ({} params) -> {} ({} params)",
+        rep.gromo.initial_arch,
+        rep.gromo.initial_params,
+        rep.gromo.final_arch,
+        rep.gromo.final_params
+    );
+    println!(
+        "    Val Metrics  : acc {:.1}% -> {:.1}% | loss {:.4} -> {:.4} | accepted={}/{}",
+        rep.gromo.initial_val_acc * 100.0,
+        rep.gromo.final_val_acc * 100.0,
+        rep.gromo.initial_val_loss,
+        rep.gromo.final_val_loss,
+        rep.gromo.accepted_steps,
+        rep.gromo.steps.len()
+    );
+    for (idx, st) in rep.gromo.steps.iter().enumerate() {
+        println!(
+            "    Step {} [L{}] | ||M||_F={:.4} | gamma={:.2} | svd_train_loss {:.4}->{:.4} | {}",
+            idx + 1,
+            st.layer_idx,
+            st.bottleneck_norm,
+            st.best_gamma,
+            st.train_loss_before,
+            st.svd_init_train_loss,
+            st.reason
+        );
+    }
+
+    println!("\n  [3. Avalanche Continual Learning (ContinualAI/avalanche — 4 Bitcoin Experiences)]");
+    println!(
+        "    Naive Continual      : avg_acc={:>5.1}% | BWT={:>+6.1}% | avg_forgetting={:>5.1}%",
+        rep.avalanche.naive.avg_accuracy * 100.0,
+        rep.avalanche.naive.backward_transfer * 100.0,
+        rep.avalanche.naive.avg_forgetting * 100.0
+    );
+    println!(
+        "    Avalanche EWC+Replay : avg_acc={:>5.1}% | BWT={:>+6.1}% | avg_forgetting={:>5.1}%",
+        rep.avalanche.ewc_replay.avg_accuracy * 100.0,
+        rep.avalanche.ewc_replay.backward_transfer * 100.0,
+        rep.avalanche.ewc_replay.avg_forgetting * 100.0
+    );
+    println!(
+        "    Retention Gain       : forgetting_reduction={:+.1}% | avg_acc_gain={:+.1}% | BWT_gain={:+.1}%",
+        rep.avalanche.forgetting_reduction * 100.0,
+        rep.avalanche.accuracy_gain * 100.0,
+        rep.avalanche.bwt_gain * 100.0
+    );
+    println!("    EWC+Replay Retention Matrix R[t][j]:");
+    for (t, row) in rep.avalanche.ewc_replay.retention_matrix.iter().enumerate() {
+        let cells: Vec<String> = row.iter().map(|v| format!("{:>5.1}%", v * 100.0)).collect();
+        println!("      After Exp {t}: [ {} ]", cells.join(" | "));
+    }
+
+    println!("\n  [4. ShinkaEvolve Algorithmic Self-Improvement (SakanaAI/ShinkaEvolve)]");
+    println!(
+        "    Archive      : {} islands | archived={} | evaluated={} | migrations={} | dup_rejected={}",
+        rep.shinka.archive.num_islands,
+        rep.shinka.archive.total_archived(),
+        rep.shinka.archive.total_evaluated,
+        rep.shinka.archive.migrations_count,
+        rep.shinka.archive.rejected_duplicates
+    );
+    println!(
+        "    Score Gain   : {:.4} -> {:.4} | R=4 Enrichment: {:.2}x -> {:.2}x",
+        rep.shinka.initial_best_score,
+        rep.shinka.final_best_score,
+        rep.shinka.initial_best_r4_enrichment,
+        rep.shinka.final_best_r4_enrichment
+    );
+    println!(
+        "    Champion     : {} [{}] ({})",
+        rep.shinka.champion.name,
+        rep.shinka.champion.proposed_by,
+        rep.shinka.champion.code_spec()
+    );
+
+    println!(
+        "\n  [5. Autonomous Regtest PoW Discovery — Evolved Organism vs. Brute-Force ({}-bit)]",
+        rep.config.difficulty_bits
+    );
+    for b in &rep.discovered_blocks {
+        println!(
+            "    Block #{} | bits=0x{:08x} | lz={} | target={} | nonce={} | attempts={} ({:.2}ms) vs BF={} ({:.2}ms)",
+            b.height,
+            b.bits_compact,
+            b.leading_zero_bits,
+            if b.meets_compact_target { "PASS" } else { "FAIL" },
+            b.valid_nonce,
+            b.attempts,
+            b.elapsed_ms,
+            b.bruteforce_attempts,
+            b.bruteforce_elapsed_ms
+        );
+        println!("      pow_hash: {}", b.pow_hash_hex);
+    }
+
+    println!("\n  ------------------------------------------------------------------------");
+    println!("  Verdict       : {}", rep.honest_verdict);
+    println!("  Total Runtime : {:.1} ms", rep.total_elapsed_ms);
+    println!("==========================================================================");
+
+    let model_path = format!("{out_dir}/btc_evolved_model.json");
+    let neat_path = format!("{out_dir}/neat_champion_genome.json");
+    let shinka_path = format!("{out_dir}/shinka_archive.json");
+    let report_path = format!("{out_dir}/btc_evolve_report.json");
+
+    write_artifact_file(
+        &model_path,
+        &out.evolved_model.to_json(),
+        "GroMo+Avalanche evolved neural model",
+    );
+    write_artifact_file(
+        &neat_path,
+        &out.neat_champion.to_json(),
+        "NEAT champion genome",
+    );
+    write_artifact_file(
+        &shinka_path,
+        &out.shinka_archive.to_json(),
+        "ShinkaEvolve multi-island archive",
+    );
+    write_artifact_file(
+        &report_path,
+        &rep.to_json(),
+        "Self-Evolving Bitcoin organism report",
+    );
+    Ok(())
+}
+
 fn run_native_vector(
     family: ModelFamily,
     task: &TaskKind,
@@ -1927,6 +2218,7 @@ fn main() {
             run_kaggle_build_cmd(req, None, dossier.as_ref(), &args, &pool)
         }
         CommandMode::BtcPow => run_btc_pow_cmd(None, None, &args, &pool),
+        CommandMode::BtcEvolve => run_btc_evolve_cmd(None, &args, &pool),
         CommandMode::Predict => run_predict(&args),
         CommandMode::Generate => run_generate(&args),
         CommandMode::QuantBench => run_quant_bench(&args),
@@ -2083,6 +2375,8 @@ fn main() {
 
                 if let ResolvedPlan::KaggleGpu { arch } = bp.plan {
                     run_kaggle_build_cmd(req, Some(arch), dossier.as_ref(), &args, &pool)
+                } else if let ResolvedPlan::BtcEvolveOrganism = bp.plan {
+                    run_btc_evolve_cmd(dossier.as_ref(), &args, &pool)
                 } else if let ResolvedPlan::BtcPowModel { family } = bp.plan {
                     run_btc_pow_cmd(Some(family), dossier.as_ref(), &args, &pool)
                 } else {
@@ -2148,7 +2442,9 @@ fn main() {
                                     *data_csv = Some(dp.clone());
                                 }
                             }
-                            ResolvedPlan::KaggleGpu { .. } | ResolvedPlan::BtcPowModel { .. } => {}
+                            ResolvedPlan::KaggleGpu { .. }
+                            | ResolvedPlan::BtcPowModel { .. }
+                            | ResolvedPlan::BtcEvolveOrganism => {}
                         }
                     }
 
@@ -2176,6 +2472,9 @@ fn main() {
                         }
                         ResolvedPlan::BtcPowModel { family } => {
                             run_btc_pow_cmd(Some(family), dossier.as_ref(), &args, &pool)
+                        }
+                        ResolvedPlan::BtcEvolveOrganism => {
+                            run_btc_evolve_cmd(dossier.as_ref(), &args, &pool)
                         }
                     }
                 }
