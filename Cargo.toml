@@ -1,8 +1,8 @@
 [package]
 name = "swarm-sort"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Live-Researched Hybrid Elemental Swarm Sort AI Model Builder (arXiv/HF/GitHub research, public dataset auto-loader, MLP/MoE/Conv1D/Causal Transformer LM, and Python/Rust Code Factory)"
+description = "Live-Researched Hybrid Elemental Swarm Sort AI Model Builder (arXiv/HF/GitHub/Kaggle research, HF & Kaggle dataset hub, MLP/MoE/Conv1D/Causal Transformer LM, Code Factory, and Kaggle T4x2 GPU Bridge)"
 
 [profile.release]
 opt-level = 3

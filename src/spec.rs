@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::dataset::TaskKind;
 use crate::factory::FactoryLang;
+use crate::kaggle_bridge::KaggleModelArch;
 use crate::model::ModelFamily;
 use crate::providers::{extract_json_string_for_key, ProviderPool};
 use crate::research_web::ResearchDossier;
@@ -17,6 +18,7 @@ pub enum BuildBackend {
     Auto,
     Native,
     Factory,
+    Kaggle,
 }
 
 impl BuildBackend {
@@ -25,8 +27,9 @@ impl BuildBackend {
             "auto" => Ok(Self::Auto),
             "native" | "rust-native" => Ok(Self::Native),
             "factory" | "code" | "synth" => Ok(Self::Factory),
+            "kaggle" | "gpu" | "cloud-gpu" => Ok(Self::Kaggle),
             other => Err(format!(
-                "unknown --backend '{other}' (expected auto, native, or factory)"
+                "unknown --backend '{other}' (expected auto, native, factory, or kaggle)"
             )),
         }
     }
@@ -72,6 +75,9 @@ pub enum ResolvedPlan {
         lang: FactoryLang,
         data_csv: Option<String>,
     },
+    KaggleGpu {
+        arch: KaggleModelArch,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -99,15 +105,20 @@ pub fn plan_blueprint(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    let wants_factory = backend_hint == BuildBackend::Factory
+    let wants_kaggle = backend_hint == BuildBackend::Kaggle
         || (backend_hint == BuildBackend::Auto
-            && (low.contains("factory")
-                || low.contains("pytorch")
-                || low.contains("python")
-                || low.contains("codebase")
-                || low.contains("generate code")
-                || low.contains("standalone repo")
-                || low.contains("custom script")));
+            && (low.contains("kaggle") || low.contains("t4 gpu") || low.contains("cloud gpu")));
+
+    let wants_factory = !wants_kaggle
+        && (backend_hint == BuildBackend::Factory
+            || (backend_hint == BuildBackend::Auto
+                && (low.contains("factory")
+                    || low.contains("pytorch")
+                    || low.contains("python")
+                    || low.contains("codebase")
+                    || low.contains("generate code")
+                    || low.contains("standalone repo")
+                    || low.contains("custom script"))));
 
     let wants_lm = arch_hint == RequestedArch::TransformerLm
         || (arch_hint == RequestedArch::Auto
@@ -183,7 +194,7 @@ pub fn plan_blueprint(
         let neon = &roster.agents[0];
         let sys = "You are 'neon', Swarm Sort Lead Architect. Map the user's AI model request and live research dossier to a blueprint. \
                    Reply ONLY with compact JSON: \
-                   {\"mode\":\"native_vector|native_lm|code_factory\",\"family\":\"mlp|moe|conv1d|transformer\",\"lang\":\"python|rust\",\"reason\":\"short\"}";
+                   {\"mode\":\"native_vector|native_lm|code_factory|kaggle_gpu\",\"family\":\"mlp|moe|conv1d|transformer\",\"lang\":\"python|rust\",\"reason\":\"short\"}";
         let research_ctx = dossier
             .map(ResearchDossier::prompt_brief)
             .unwrap_or_else(|| "none".to_string());
@@ -206,7 +217,45 @@ pub fn plan_blueprint(
         }
     }
 
-    // Honor explicit user CLI overrides first, then neon LLM plan, then deterministic rule.
+    // Honor explicit user CLI overrides first (Kaggle GPU -> CodeFactory -> neon LLM -> deterministic).
+    if wants_kaggle {
+        let k_arch = match arch_hint {
+            RequestedArch::Mlp => KaggleModelArch::Mlp,
+            RequestedArch::Moe => KaggleModelArch::Moe,
+            RequestedArch::Conv1d => KaggleModelArch::Conv1d,
+            RequestedArch::TransformerLm => KaggleModelArch::TransformerLm,
+            RequestedArch::Auto => {
+                if wants_lm {
+                    KaggleModelArch::TransformerLm
+                } else if let Some((_, ref fam, _, _)) = llm_plan {
+                    KaggleModelArch::from_str(fam).unwrap_or(match default_family {
+                        ModelFamily::Moe => KaggleModelArch::Moe,
+                        ModelFamily::Conv1d => KaggleModelArch::Conv1d,
+                        ModelFamily::Mlp => KaggleModelArch::Mlp,
+                    })
+                } else {
+                    match default_family {
+                        ModelFamily::Moe => KaggleModelArch::Moe,
+                        ModelFamily::Conv1d => KaggleModelArch::Conv1d,
+                        ModelFamily::Mlp => KaggleModelArch::Mlp,
+                    }
+                }
+            }
+        };
+        let planned_by = llm_plan
+            .as_ref()
+            .map_or_else(|| "local-tcb".to_string(), |(_, _, _, r)| r.clone());
+        return ModelBlueprint {
+            request: request.to_string(),
+            plan: ResolvedPlan::KaggleGpu { arch: k_arch },
+            planned_by,
+            rationale: format!(
+                "Kaggle Cloud GPU PyTorch Swarm Sort Bridge ({}) tailored to request",
+                k_arch.name()
+            ),
+        };
+    }
+
     if backend_hint == BuildBackend::Factory || (backend_hint == BuildBackend::Auto && wants_factory) {
         let lang = factory_lang_hint.unwrap_or_else(|| {
             if let Some((_, _, ref l, _)) = llm_plan {
