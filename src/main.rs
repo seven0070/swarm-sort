@@ -14,7 +14,9 @@ use swarm_sort::kaggle_bridge::{
     run_kaggle_build, KaggleAccelerator, KaggleBuildConfig, KaggleModelArch,
 };
 use swarm_sort::model::{ModelFamily, NeuralModel, QuantMode};
+use swarm_sort::platonic::run_platonic_benchmark;
 use swarm_sort::providers::{load_dotenv_if_present, ProviderPool};
+use swarm_sort::reasoning_core::{reason_with_tools, ReasoningConfig};
 use swarm_sort::research_web::{run_live_research, ResearchDossier};
 use swarm_sort::researcher::WorkKind;
 use swarm_sort::rng::Rng;
@@ -28,6 +30,8 @@ enum CommandMode {
     Predict,
     Generate,
     QuantBench,
+    Reason,
+    PlatonicBench,
     Factory,
     Research,
     FetchData,
@@ -87,6 +91,9 @@ struct CliArgs {
     speculative: bool,
     draft_k: usize,
     quant_mode: Option<QuantMode>,
+    // v0.7 Platonic Looped Reasoning Core options
+    loops: usize,
+    entropy_thresh: f64,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -110,6 +117,14 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "quant-bench" | "quant" => {
                 mode = CommandMode::QuantBench;
+                i = 1;
+            }
+            "reason" | "think" => {
+                mode = CommandMode::Reason;
+                i = 1;
+            }
+            "platonic-bench" | "platonic" => {
+                mode = CommandMode::PlatonicBench;
                 i = 1;
             }
             "factory" | "synth" => {
@@ -198,12 +213,23 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut speculative = false;
     let mut draft_k = 4usize;
     let mut quant_mode: Option<QuantMode> = None;
+    let mut loops = 4usize;
+    let mut entropy_thresh = 0.45f64;
 
     // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
     if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
         if let Some(arg) = raw_args.get(i) {
             if !arg.starts_with('-') && arg.contains('/') {
                 kaggle_kernel_ref = Some(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    // Allow optional positional query right after `reason`.
+    if matches!(mode, CommandMode::Reason) {
+        if let Some(arg) = raw_args.get(i) {
+            if !arg.starts_with('-') {
+                request = Some(arg.clone());
                 i += 1;
             }
         }
@@ -261,7 +287,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--arch" | "--family" => {
                 i += 1;
-                let v = raw_args.get(i).ok_or("--arch requires auto|mlp|moe|conv1d|transformer")?;
+                let v = raw_args.get(i).ok_or("--arch requires auto|mlp|moe|conv1d|transformer|platonic")?;
                 arch = RequestedArch::from_str(v)?;
             }
             "--lang" => {
@@ -417,6 +443,19 @@ fn parse_args() -> Result<CliArgs, String> {
                     quant_mode = Some(QuantMode::from_str(v)?);
                 }
             }
+            "--loops" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--loops requires a number")?;
+                loops = v.parse::<usize>().map_err(|_| format!("invalid --loops '{v}'"))?.max(1);
+            }
+            "--entropy-thresh" | "--entropy-threshold" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--entropy-thresh requires a float in [0, 1]")?;
+                entropy_thresh = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --entropy-thresh '{v}'"))?
+                    .clamp(0.0, 1.0);
+            }
             "-v" | "--verbose" => verbose = true,
             unknown => return Err(format!("unknown argument '{unknown}' (try --help)")),
         }
@@ -476,33 +515,42 @@ fn parse_args() -> Result<CliArgs, String> {
         speculative,
         draft_k,
         quant_mode,
+        loops,
+        entropy_thresh,
     })
 }
 
 fn print_help() {
     println!(
-        "swarm-sort v0.6 — Live-Researched AI Model Builder, Frontier Inference, Code Factory & Kaggle GPU Bridge (Rust)\n\
+        "swarm-sort v0.7 — Platonic Reasoning Core, Live-Researched AI Model Builder, Frontier Inference, Code Factory & Kaggle GPU Bridge (Rust)\n\
          \n\
          SUBCOMMANDS:\n\
-           build          Plan & build an AI model from --request / --data / --auto-data (default)\n\
-           quant-bench    Benchmark selective precision quantization (ternary158 / int2 / int8) on an exported model\n\
-           kaggle-build   Train & evolve a PyTorch GPU model on Kaggle T4x2 + Multi-Round Cloud Feedback\n\
-           kaggle-probe   Verify Kaggle CLI, authenticated account, datasets & kernel readiness\n\
-           kaggle-status  Check live status & logs of a Kaggle kernel (<user/slug>)\n\
-           kaggle-pull    Download Kaggle kernel outputs & run local Immutable Tier-0 Critic\n\
-           research       Run Live World Research Stage (arXiv + HF + GitHub + Kaggle + argon)\n\
-           fetch-data     Discover or download a public HF or Kaggle dataset with Tier-0 validation\n\
-           predict        Run live inference on an exported MLP / MoE / Conv1d model JSON\n\
-           generate       Generate text from an exported Transformer LM JSON (supports --speculative DSpine)\n\
-           factory        Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
-           probe          Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
+           build           Plan & build an AI model from --request / --data / --auto-data (default)\n\
+           reason          Run Weight-Tied Looped Small Reasoning Core + Entropy-Gated Tool/Knowledge Runtime\n\
+           platonic-bench  Benchmark Platonic Representation Alignment (Linear CKA, Mutual k-NN, Student vs Teacher)\n\
+           quant-bench     Benchmark selective precision quantization (ternary158 / int2 / int8) on an exported model\n\
+           kaggle-build    Train & evolve a PyTorch GPU model on Kaggle T4x2 + Multi-Round Cloud Feedback\n\
+           kaggle-probe    Verify Kaggle CLI, authenticated account, datasets & kernel readiness\n\
+           kaggle-status   Check live status & logs of a Kaggle kernel (<user/slug>)\n\
+           kaggle-pull     Download Kaggle kernel outputs & run local Immutable Tier-0 Critic\n\
+           research        Run Live World Research Stage (arXiv + HF + GitHub + Kaggle + argon)\n\
+           fetch-data      Discover or download a public HF or Kaggle dataset with Tier-0 validation\n\
+           predict         Run live inference on an exported MLP / MoE / Conv1d model JSON\n\
+           generate        Generate text from an exported Transformer LM JSON (supports --speculative DSpine)\n\
+           factory         Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
+           probe           Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
+         \n\
+         PLATONIC REASONING CORE FLAGS (v0.7):\n\
+           --loops <N>                             Weight-tied latent thinking loops for `reason` (default: 4)\n\
+           --entropy-thresh <F>                    Normalized entropy threshold to trigger external fetch (default: 0.45)\n\
+           --export <PATH>                         Export ReasoningTrace or PlatonicBenchReport JSON\n\
          \n\
          FRONTIER INFERENCE & QUANTIZATION FLAGS (v0.6):\n\
            --quant <ternary|int2|int8|all>         Selective quantization mode for `quant-bench` (default: all)\n\
            --speculative                           Use DSpine k-token lossless speculative drafting in `generate`\n\
            --draft-k <K>                           Draft length for `--speculative` (default: 4)\n\
          \n\
-         KAGGLE GPU BRIDGE FLAGS (v0.6):\n\
+         KAGGLE GPU BRIDGE FLAGS (v0.7):\n\
            --kaggle-dataset <owner/slug>           Attach Kaggle dataset to GPU kernel (or fetch locally)\n\
            --accelerator <NvidiaTeslaT4|cpu|TpuV5E8> Kaggle hardware target (default: NvidiaTeslaT4)\n\
            --rounds <N>                            Multi-Round Cloud Feedback Loop rounds (default: 1)\n\
@@ -514,13 +562,13 @@ fn print_help() {
            --poll-secs <SECS>                      Status polling interval in seconds (default: 10)\n\
          \n\
          RESEARCH, DATA & BUILD OPTIONS:\n\
-           --request <TEXT>                        Describe the AI model you want built\n\
-           --live-research                         Query live arXiv, HF, GitHub & Kaggle before building\n\
+           --request <TEXT>                        Describe the AI model or reasoning query\n\
+           --live-research                         Query live arXiv, HF, GitHub & Kaggle before building/reasoning\n\
            --auto-data                             Auto-discover & attach/download a matching public dataset\n\
            --hf-dataset <owner/name>               Use a public Hugging Face dataset\n\
            --data <PATH>                           Local dataset (.csv for tabular, .txt for LM)\n\
-           --task <spirals|bitlogic|waveforms>     Built-in benchmark task for `build` or `quant-bench`\n\
-           --arch <auto|mlp|moe|conv1d|transformer> Target architecture (default: auto)\n\
+           --task <spirals|bitlogic|waveforms>     Built-in benchmark task for `build`, `quant-bench`, or `platonic-bench`\n\
+           --arch <auto|mlp|moe|conv1d|transformer|platonic> Target architecture (default: auto)\n\
            --backend <auto|native|factory|kaggle>  Execution target (default: auto)\n\
            --lang <python|rust>                    Target language for factory mode\n\
            --swarm-size <N>                        Models in the Swarm Sort line\n\
@@ -671,8 +719,12 @@ fn resolve_kaggle_arch(req: &str, arch_hint: RequestedArch, dossier: Option<&Res
         RequestedArch::Moe => KaggleModelArch::Moe,
         RequestedArch::Conv1d => KaggleModelArch::Conv1d,
         RequestedArch::TransformerLm => KaggleModelArch::TransformerLm,
+        RequestedArch::PlatonicCore => KaggleModelArch::PlatonicCore,
         RequestedArch::Auto => {
             let low = req.to_ascii_lowercase();
+            if low.contains("platonic") || low.contains("looped") || low.contains("small reasoning") {
+                return KaggleModelArch::PlatonicCore;
+            }
             if low.contains("transformer")
                 || low.contains("language model")
                 || low.contains("story")
@@ -801,6 +853,31 @@ fn run_kaggle_build_cmd(
                         .unwrap_or("n/a");
                     println!(
                         "           dspine[k=4]: avg_accepted_len={acc_len:.2} | speedup={spd:.2}x | parity={parity}"
+                    );
+                }
+                if m.platonic_cka.is_some() || m.loop_depth.is_some() {
+                    let loops = m
+                        .loop_depth
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let cka = m
+                        .platonic_cka
+                        .map(|v| format!("{v:.4}"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let mknn = m
+                        .platonic_mutual_knn
+                        .map(|v| format!("{v:.4}"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let save = m
+                        .param_compression_vs_baseline
+                        .map(|v| format!("{v:.2}x"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let fr = m
+                        .uncertainty_fetch_rate
+                        .map(|v| format!("{:.1}%", v * 100.0))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    println!(
+                        "           platonic[loops={loops}, cka={cka}, mknn={mknn}, param_save={save}, fetch_rate={fr}]"
                     );
                 }
                 if !m.sample_output.is_empty() {
@@ -1042,6 +1119,181 @@ fn run_quant_bench(args: &CliArgs) -> Result<(), String> {
         );
     }
     println!("==========================================================================");
+    Ok(())
+}
+
+fn run_reason_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(), String> {
+    let query = args
+        .request
+        .as_deref()
+        .unwrap_or("Compute (42.5 * 8) + sqrt(144) and explain how a small reasoning core avoids hallucinating arithmetic");
+
+    let parsed_input_vec = if let Some(ref vec_str) = args.input_vec {
+        let vals: Result<Vec<f64>, _> = vec_str
+            .split(',')
+            .map(|s| s.trim().parse::<f64>())
+            .collect();
+        Some(vals.map_err(|_| format!("invalid --input '{vec_str}'"))?)
+    } else {
+        None
+    };
+
+    let cfg = ReasoningConfig {
+        max_loops: args.loops.max(1),
+        entropy_threshold: args.entropy_thresh,
+        halt_threshold: (args.entropy_thresh * 0.55).clamp(0.10, 0.35),
+        live_research: args.live_research && !args.offline,
+        model_path: args.model_path.clone(),
+        input_vec: parsed_input_vec,
+        timeout_secs: args.timeout_secs,
+        seed: args.seed,
+    };
+
+    let trace = reason_with_tools(query, &cfg, pool);
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v0.7 — Platonic Looped Small Reasoning Core & Tool Runtime");
+    println!("==========================================================================");
+    println!("  Query:       \"{}\"", trace.query);
+    println!(
+        "  Core:        Weight-Tied Looped Transformer (params={} | loops={}/{} | halted_early={})",
+        trace.core_params, trace.loops_executed, trace.max_loops, trace.halted_early
+    );
+    println!(
+        "  Gate:        entropy_thresh={:.2} | uncertainty_triggered={} | tier0_verified={}",
+        cfg.entropy_threshold,
+        trace.uncertainty_triggered,
+        if trace.tier0_verified { "PASS" } else { "FAIL" }
+    );
+    println!("--------------------------------------------------------------------------");
+    println!("  [Latent Thinking Trajectory]");
+    for (idx, (&h, &d)) in trace
+        .loop_entropies
+        .iter()
+        .zip(trace.loop_deltas.iter())
+        .enumerate()
+    {
+        println!(
+            "    loop {:>2}/{} | H_norm={:.4} | delta_L2={:.5}",
+            idx + 1,
+            trace.max_loops,
+            h,
+            d
+        );
+    }
+    println!("\n  [External Tool & Verification Runtime ({} call(s))]", trace.tool_calls.len());
+    for tc in &trace.tool_calls {
+        let status = if tc.ok { "OK" } else { "ERR" };
+        println!(
+            "    - {:<16} [{} | {:>3}ms] in=\"{}\" -> {}",
+            tc.tool, status, tc.latency_ms, tc.input, tc.output
+        );
+    }
+    println!("\n  [Grounded Answer (synthesized_by={})]", trace.synthesized_by);
+    for line in trace.grounded_answer.lines() {
+        println!("    {line}");
+    }
+    println!("--------------------------------------------------------------------------");
+    println!(
+        "  Tier-0 Verified: {} | Elapsed: {} ms",
+        if trace.tier0_verified { "PASS" } else { "FAIL" },
+        trace.elapsed_ms
+    );
+    println!("==========================================================================");
+
+    if let Some(ref exp) = args.export_path {
+        write_artifact_file(exp, &trace.to_json(), "reasoning trace");
+    }
+    Ok(())
+}
+
+fn run_platonic_bench_cmd(args: &CliArgs) -> Result<(), String> {
+    let family = match args.arch {
+        RequestedArch::Mlp => ModelFamily::Mlp,
+        RequestedArch::Moe => ModelFamily::Moe,
+        RequestedArch::Conv1d => ModelFamily::Conv1d,
+        _ => ModelFamily::Moe,
+    };
+    let task = if let Some(ref dp) = args.data_path {
+        TaskKind::Csv(dp.clone())
+    } else if let Some(ref t) = args.task {
+        t.clone()
+    } else if family == ModelFamily::Conv1d {
+        TaskKind::Waveforms
+    } else {
+        TaskKind::BitLogic
+    };
+    let dataset = Dataset::load(&task, args.seed)?;
+    let rep = run_platonic_benchmark(family, &dataset, args.seed);
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v0.7 — Platonic Representation Alignment Benchmark");
+    println!("  (Linear CKA & Mutual k-NN, inspired by arXiv:2405.07987)");
+    println!("==========================================================================");
+    println!(
+        "  Dataset:   {} [{}] (train={}, val={}, test={})",
+        rep.dataset_name,
+        task.name(),
+        dataset.train.len(),
+        dataset.val.len(),
+        dataset.test.len()
+    );
+    println!("  Family:    {} | Seed: {} | Runtime: {} ms", rep.family.name(), args.seed, rep.elapsed_ms);
+    println!("  Teacher:   {} ({} params)", rep.teacher_arch, rep.teacher_params);
+    println!(
+        "  Student:   {} ({} params | {:.2}x parameter reduction)",
+        rep.student_arch, rep.student_params, rep.param_reduction_x
+    );
+    println!("--------------------------------------------------------------------------");
+    println!(
+        "  {:<18} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>12}",
+        "Model", "Params", "TestAcc", "Loss", "LinCKA", "mKNN@8", "Acc/log10(P)"
+    );
+    println!("--------------------------------------------------------------------------");
+    println!(
+        "  {:<18} | {:>7} | {:>6.1}% | {:>7.4} | {:>7} | {:>7} | {:>12.4}",
+        "Teacher (Large)",
+        rep.teacher_params,
+        rep.teacher_acc * 100.0,
+        rep.teacher_loss,
+        "1.0000",
+        "1.0000",
+        rep.teacher_efficiency
+    );
+    println!(
+        "  {:<18} | {:>7} | {:>6.1}% | {:>7.4} | {:>7.4} | {:>7.4} | {:>12.4}",
+        "Student (Raw)",
+        rep.student_params,
+        rep.student_raw_acc * 100.0,
+        rep.student_raw_loss,
+        rep.cka_raw_vs_teacher,
+        rep.mknn_raw_vs_teacher,
+        rep.student_raw_efficiency
+    );
+    println!(
+        "  {:<18} | {:>7} | {:>6.1}% | {:>7.4} | {:>7.4} | {:>7.4} | {:>12.4}",
+        "Student (Platonic)",
+        rep.student_params,
+        rep.student_platonic_acc * 100.0,
+        rep.student_platonic_loss,
+        rep.cka_platonic_vs_teacher,
+        rep.mknn_platonic_vs_teacher,
+        rep.student_platonic_efficiency
+    );
+    println!("--------------------------------------------------------------------------");
+    println!(
+        "  Platonic Gain vs Raw: acc {:+.1}% | CKA {:+.4} | mKNN {:+.4} | Eff {:+.4} ({:.2}x smaller than Teacher)",
+        (rep.student_platonic_acc - rep.student_raw_acc) * 100.0,
+        rep.cka_platonic_vs_teacher - rep.cka_raw_vs_teacher,
+        rep.mknn_platonic_vs_teacher - rep.mknn_raw_vs_teacher,
+        rep.student_platonic_efficiency - rep.student_raw_efficiency,
+        rep.param_reduction_x
+    );
+    println!("==========================================================================");
+
+    if let Some(ref exp) = args.export_path {
+        write_artifact_file(exp, &rep.to_json(), "platonic benchmark report");
+    }
     Ok(())
 }
 
@@ -1455,6 +1707,8 @@ fn main() {
         CommandMode::Predict => run_predict(&args),
         CommandMode::Generate => run_generate(&args),
         CommandMode::QuantBench => run_quant_bench(&args),
+        CommandMode::Reason => run_reason_cmd(&args, &pool),
+        CommandMode::PlatonicBench => run_platonic_bench_cmd(&args),
         CommandMode::Research => {
             let req = args
                 .request
@@ -1697,7 +1951,7 @@ fn main() {
                         }
                     }
                 }
-            } else if args.arch == RequestedArch::TransformerLm {
+            } else if matches!(args.arch, RequestedArch::TransformerLm | RequestedArch::PlatonicCore) {
                 let mut resolved_data = args.data_path.clone();
                 if resolved_data.is_none() {
                     if let Some(k_ref) = &args.kaggle_dataset {

@@ -1,58 +1,54 @@
-# `swarm-sort` (v0.6 — Frontier Inference, Selective Quantization, DSpine & Kaggle GPU Bridge)
+# `swarm-sort` (v0.7 — Platonic Reasoning Core, Entropy-Gated Tool Runtime, Frontier Inference & Kaggle GPU Bridge)
 
-A zero-dependency pure-Rust **Swarm Sort** engine (`std`-only) that researches your requested AI topic live across **arXiv**, **Hugging Face Hub**, **GitHub**, and **Kaggle Datasets**, discovers and validates open datasets, plans a model blueprint across **NVIDIA NIM** (Nemotron + **Kimi-K3.1-Pro**) & **Token Harbor**, and builds, quantizes, and serves complete trained AI models — locally in pure Rust, via synthesized **Python/Rust Code Factory**, or on **Kaggle Cloud GPUs (`NvidiaTeslaT4` T4 × 2 / `TpuV5E8`)**.
+A zero-dependency pure-Rust **Swarm Sort** engine (`std`-only) that researches your requested AI topic live across **arXiv**, **Hugging Face Hub**, **GitHub**, and **Kaggle Datasets**, discovers and validates open datasets, measures **Platonic representation alignment**, runs a **weight-tied looped small reasoning core with entropy-gated external tools**, and builds, quantizes, and serves complete trained AI models — locally in pure Rust, via synthesized **Python/Rust Code Factory**, or on **Kaggle Cloud GPUs (`NvidiaTeslaT4` T4 × 2 / `TpuV5E8`)**.
 
-## What `v0.6.0` Adds & Does End-to-End
+## What `v0.7.0` Adds
 
-1. **Frontier Kimi-K3.1-Pro NVIDIA NIM Routing (`src/providers.rs`, `src/roster.rs`)**
-   - Extends fast-JSON `chat_template_kwargs: {"enable_thinking": false}` handling to `kimi-k3` alongside `nemotron-3` (preserving `reasoning_content` fallback).
-   - Adds `NVIDIA_NIM_KIMI_MODEL` (default `moonshotai/kimi-k3.1-pro`) as a specialist/backup route on `neon`, `argon`, and `boron`.
+1. **Platonic Representation Alignment Engine (`platonic-bench`, `src/platonic.rs`, `src/model.rs`)**
+   - Inspired by *The Platonic Representation Hypothesis* (arXiv:2405.07987), implements exact **Linear CKA** (`linear_cka`, rotation/scale-invariant and works cleanly when `d_a != d_b`) and Section 2.1 **Mutual k-NN** (`mutual_knn` on L2-normalized cosine neighborhoods).
+   - Adds `NeuralModel::hidden_representations` and controlled Teacher-vs-Student **Platonic Distillation** (task CE + KL logit distillation + exact analytical Linear CKA / Gram-matrix geometry alignment), measuring accuracy, CKA, Mutual k-NN, parameter reduction, and reasoning efficiency (`acc / log10(params)`).
 
-2. **Selective Precision MoE/Model Quantization (`quant-bench`, `src/model.rs`)**
-   - Implements Kimi-K3.1-Pro `kda-all` selective precision: for **MoE**, quantizes **only** routed expert weights while keeping routers, biases, and output layers at 100% FP64/FP32; for **MLP/Conv1D**, quantizes hidden dense weights while keeping input stems, output heads, and biases at full precision.
-   - Supports **Bonsai Ternary 1.58-bit** (`ternary158`), **EXL3 Block-32 2-bit** (`int2_exl3`), and **`llm.asm` Block-32 INT8** (`int8_block32`), reporting effective bits-per-weight (`eff_bpw`), BF16 compression ratio (`compression_x`), accuracy/loss parity, and exact output `logit_cosine`.
+2. **Weight-Tied Looped Small Reasoning Core & Entropy-Gated Tool Runtime (`reason`, `src/reasoning_core.rs`)**
+   - Wraps a single weight-tied compact `TransformerBlock` executed iteratively for `1..=max_loops` thinking steps with fixed-capacity loop-step embeddings and a learned residual loop gate — preserving the **exact same parameter count** regardless of loop count.
+   - Tracks normalized predictive Shannon entropy `H_norm = -sum(p * ln(p)) / ln(V)` and latent delta `||h^(k) - h^(k-1)||_2` per loop with adaptive early halting (`H_norm < halt_threshold && delta < 0.02`).
+   - Offloads uncertain or exact-compute queries to real deterministic tools instead of hallucinating: `CALC` (safe pure-Rust recursive-descent math parser `eval_math_expr`), `KNOWLEDGE_SEARCH` (local verified KB + optional live arXiv/HF/GitHub/Kaggle research), `MODEL_INFER` (exported `NeuralModel` JSON live inference), and `TIER0_VERIFY`, with pure `--offline` Local TCB synthesis or optional grounded `neon`/`argon` synthesis.
 
-3. **DSpine Adjacent Causal Speculative Drafting (`generate --speculative`, `src/transformer.rs`)**
-   - Adds lossless parallel `k`-token speculative decoding (`TransformerLm::generate_speculative`) using a shallow-layer early-exit + adjacent causal predecessor feature injection drafter (inspired by DSpine, arXiv:2609.36173), guaranteeing **100% exact greedy token parity** with standard autoregressive decoding.
+3. **Kaggle Cloud Bridge `PlatonicCore` (`kaggle-build --arch platonic`, `src/kaggle_bridge.rs`)**
+   - Adds `KaggleModelArch::PlatonicCore` (`platonic` / `looped` / `reasoning` / `platonic-core`) backed by **`PlatonicLoopedReasoningLM`**: 1 shared `ModernTransformerBlock` looped `max(3, depth)` times with `loop_emb`, zero-init `loop_gates`, and DSpine layer-wise gated adjacent causal injection (~3×–4× smaller than an unrolled baseline LM).
+   - Evaluates exact PyTorch/NumPy `platonic_cka`, `platonic_mutual_knn`, `loop_depth`, `param_compression_vs_baseline`, `mean_entropy`, `uncertainty_fetch_rate`, and DSpine `k=4` speculative verification, with backward-compatible `metrics.json` parsing and Tier-0 CPU budget clamping.
 
-4. **Kaggle Cloud GPU Bridge v0.6 (`kaggle-build`, `kaggle-probe`, `kaggle-status`, `kaggle-pull`, `src/kaggle_bridge.rs`)**
-   - **`SparseMoENet`**: adds a dedicated full-precision **Shared Expert** (`self.shared_expert`) alongside routed experts (`self.experts`) and runs a post-training **Selective Routed-Expert Quantization Parity Bench** (`Int2` + `Ternary 1.58-bit` + `Block-INT8`), emitting `eff_bpw`, `compression_x`, `quant_test_metric`, and `quant_logit_cosine` in `metrics.json`.
-   - **`ModernCausalTransformerLM`**: adds **DSpine Layer-Wise Gated Adjacent Causal Injection** (`self.dspine_proj` + zero-initialized `self.dspine_gate`), layer-wise output-embedding auxiliary supervision (`0.08 * sum_l CE(lm_head(norm_f(h_l)), targets)`), and a post-training `k=4` **DSpine Speculative Verification Benchmark** emitting `dspine_avg_accepted_len`, `dspine_exact_parity`, and `dspine_speedup_x`.
-   - Backward-compatible `metrics.json` parser & Immutable Local Tier-0 Critic (`tier0_verification.json`).
-
-5. **Live World Research, Public Dataset Hub, Native Pure-Rust Builder & Code Factory**
-   - Parallel live queries across arXiv, Hugging Face, Kaggle Datasets, and GitHub (`research`, `--live-research`), zero-leakage train-only dataset normalization (`fetch-data`, `--auto-data`), native pure-Rust MLP/MoE/Conv1D/Transformer LM Swarm Sort (`build`, `predict`, `generate`), and standalone Python/Rust Code Factory (`factory`).
+4. **v0.6 Foundations Preserved**
+   - Frontier **Kimi-K3.1-Pro + Nemotron** NVIDIA NIM & Token Harbor routing, **Selective Precision MoE/Model Quantization** (`quant-bench`: `ternary158`, `int2_exl3`, `int8_block32`), **DSpine lossless `k`-token speculative drafting** (`generate --speculative`), live multi-source research (`research`), public dataset hub (`fetch-data`), and Python/Rust Code Factory (`factory`).
 
 ## Quick Start
 
 ```bash
-# Run all unit, gradient, selective quantization, DSpine parity, safety & bridge tests
+# Run all unit, Platonic CKA/mKNN, Looped Reasoning Core, selective quantization, DSpine parity, safety & bridge tests
 cargo test
 
-# 1. Verify NVIDIA NIM (Nemotron + Kimi-K3.1-Pro) + Token Harbor + Kaggle Bridge connectivity
-cargo run --release -- probe
+# 1. Run Platonic Representation Alignment benchmark (Teacher vs Raw Student vs Platonic-Distilled Student)
+cargo run --release -- platonic-bench --task bitlogic --arch moe
+cargo run --release -- platonic-bench --task spirals --arch mlp
 
-# 2. Build a local pure-Rust MoE model and benchmark Selective Precision Quantization
+# 2. Run Weight-Tied Looped Small Reasoning Core with Entropy-Gated Tools (100% offline deterministic)
+cargo run --release -- reason \
+  --request "Compute (42.5 * 8) + sqrt(144) and explain how a small reasoning core avoids hallucinating arithmetic" \
+  --loops 4 --entropy-thresh 0.45 --offline --export out/reasoning_trace.json
+
+# 3. Dry-run or push a v0.7 Kaggle Platonic Looped Reasoning LM build
+cargo run --release -- kaggle-build \
+  --request "build a weight-tied platonic looped reasoning language model" \
+  --arch platonic --dry-run --out-dir out/kaggle_platonic_core
+
+# 4. Selective Precision MoE Quantization & DSpine Speculative Generation
 cargo run --release -- build --arch moe --task bitlogic --export out/moe_bitlogic.json
 cargo run --release -- quant-bench --model out/moe_bitlogic.json --task bitlogic
-cargo run --release -- quant-bench --model out/moe_bitlogic.json --task bitlogic --quant int2
-
-# 3. Build a local pure-Rust Transformer LM and run DSpine lossless speculative generation
 cargo run --release -- build --arch transformer --export out/champion_lm.json
 cargo run --release -- generate --model out/champion_lm.json --prompt "swarm " --tokens 48 --speculative
-
-# 4. Dry-run or push a v0.6 Kaggle T4x2 GPU Shared-Expert MoE or DSpine Transformer build
-cargo run --release -- kaggle-build \
-  --request "build a sparse MoE heart failure risk classifier on Kaggle GPU" \
-  --live-research --auto-data --arch moe --rounds 2 --out-dir out/kaggle_heart_moe
-
-cargo run --release -- kaggle-build \
-  --request "build a causal transformer language model for short stories" \
-  --arch transformer --hf-dataset roneneldan/TinyStories --dry-run --out-dir out/kaggle_dspine_lm
 ```
 
 ## Security & Secret Hygiene
 
 - API keys (`NVIDIA_NIM_API_KEY`, `TOKEN_HARBOR_API_KEY`) are loaded from environment variables or gitignored `.env` (see `.env.example`) and passed to `curl` via stdin (`--config -`).
 - Kaggle credentials live exclusively in `~/.kaggle/access_token` (`chmod 600`) or `KAGGLE_API_TOKEN` and are never passed on CLI arguments or written into generated notebooks (enforced by `validate_kaggle_script_safety`).
-- Use `--offline` for 100% local deterministic LLM fallback (`local-tcb`).
+- Use `--offline` for 100% local deterministic reasoning & Local TCB fallback (`local-tcb`).

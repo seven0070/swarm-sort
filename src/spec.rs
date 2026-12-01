@@ -42,6 +42,7 @@ pub enum RequestedArch {
     Moe,
     Conv1d,
     TransformerLm,
+    PlatonicCore,
 }
 
 impl RequestedArch {
@@ -52,8 +53,9 @@ impl RequestedArch {
             "moe" | "experts" | "mixture" => Ok(Self::Moe),
             "conv" | "conv1d" | "cnn" => Ok(Self::Conv1d),
             "transformer" | "lm" | "llm" | "gpt" | "text" => Ok(Self::TransformerLm),
+            "platonic" | "looped" | "reasoning" | "platonic-core" => Ok(Self::PlatonicCore),
             other => Err(format!(
-                "unknown --arch '{other}' (expected auto, mlp, moe, conv1d, or transformer)"
+                "unknown --arch '{other}' (expected auto, mlp, moe, conv1d, transformer, or platonic)"
             )),
         }
     }
@@ -120,7 +122,14 @@ pub fn plan_blueprint(
                     || low.contains("standalone repo")
                     || low.contains("custom script"))));
 
+    let wants_platonic = arch_hint == RequestedArch::PlatonicCore
+        || (arch_hint == RequestedArch::Auto
+            && (low.contains("platonic")
+                || low.contains("looped reasoning")
+                || low.contains("small reasoning core")));
+
     let wants_lm = arch_hint == RequestedArch::TransformerLm
+        || wants_platonic
         || (arch_hint == RequestedArch::Auto
             && (data_ext.as_deref() == Some("txt")
                 || data_ext.as_deref() == Some("md")
@@ -224,8 +233,11 @@ pub fn plan_blueprint(
             RequestedArch::Moe => KaggleModelArch::Moe,
             RequestedArch::Conv1d => KaggleModelArch::Conv1d,
             RequestedArch::TransformerLm => KaggleModelArch::TransformerLm,
+            RequestedArch::PlatonicCore => KaggleModelArch::PlatonicCore,
             RequestedArch::Auto => {
-                if wants_lm {
+                if wants_platonic {
+                    KaggleModelArch::PlatonicCore
+                } else if wants_lm {
                     KaggleModelArch::TransformerLm
                 } else if let Some((_, ref fam, _, _)) = llm_plan {
                     KaggleModelArch::from_str(fam).unwrap_or(match default_family {
