@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use swarm_sort::btc_pow::{run_btc_pow_pipeline, BtcPowConfig};
 use swarm_sort::data_hub::{
     auto_discover_and_fetch_dataset, auto_discover_kaggle_dataset_ref, fetch_hf_dataset_to_local,
     fetch_kaggle_dataset_to_local, DatasetDownloadKind, FetchedDataset,
@@ -21,12 +22,15 @@ use swarm_sort::research_web::{run_live_research, ResearchDossier};
 use swarm_sort::researcher::WorkKind;
 use swarm_sort::rng::Rng;
 use swarm_sort::roster::RosterMode;
-use swarm_sort::spec::{plan_blueprint, BuildBackend, RequestedArch, ResolvedPlan};
+use swarm_sort::spec::{
+    is_btc_pow_request, plan_blueprint, BuildBackend, RequestedArch, ResolvedPlan,
+};
 use swarm_sort::swarm_sort::{SwarmConfig, SwarmSortEngine};
 use swarm_sort::transformer::{SwarmSortLmEngine, TransformerLm};
 
 enum CommandMode {
     Build,
+    BtcPow,
     Predict,
     Generate,
     QuantBench,
@@ -94,6 +98,10 @@ struct CliArgs {
     // v0.7 Platonic Looped Reasoning Core options
     loops: usize,
     entropy_thresh: f64,
+    // v0.8 Autonomous Bitcoin PoW Explorer & Reduced-Round Cryptanalysis options
+    difficulty_bits: u32,
+    btc_blocks: usize,
+    btc_samples: usize,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -105,6 +113,10 @@ fn parse_args() -> Result<CliArgs, String> {
         match first.as_str() {
             "build" => {
                 mode = CommandMode::Build;
+                i = 1;
+            }
+            "btc-pow" | "btc" | "pow" => {
+                mode = CommandMode::BtcPow;
                 i = 1;
             }
             "predict" | "infer" => {
@@ -215,6 +227,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut quant_mode: Option<QuantMode> = None;
     let mut loops = 4usize;
     let mut entropy_thresh = 0.45f64;
+    let mut difficulty_bits = 12u32;
+    let mut btc_blocks = 3usize;
+    let mut btc_samples = 600usize;
 
     // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
     if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
@@ -456,6 +471,32 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --entropy-thresh '{v}'"))?
                     .clamp(0.0, 1.0);
             }
+            "--difficulty-bits" | "--difficulty" => {
+                i += 1;
+                let v = raw_args
+                    .get(i)
+                    .ok_or("--difficulty-bits requires an integer in 4..=20")?;
+                difficulty_bits = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --difficulty-bits '{v}'"))?
+                    .clamp(4, 20);
+            }
+            "--blocks" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--blocks requires a positive integer")?;
+                btc_blocks = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --blocks '{v}'"))?
+                    .max(1);
+            }
+            "--samples" => {
+                i += 1;
+                let v = raw_args.get(i).ok_or("--samples requires a number")?;
+                btc_samples = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --samples '{v}'"))?
+                    .max(40);
+            }
             "-v" | "--verbose" => verbose = true,
             unknown => return Err(format!("unknown argument '{unknown}' (try --help)")),
         }
@@ -465,8 +506,11 @@ fn parse_args() -> Result<CliArgs, String> {
     if no_export {
         export_path = None;
     }
-    if matches!(mode, CommandMode::KaggleBuild) && !swarm_size_explicit {
+    if matches!(mode, CommandMode::KaggleBuild | CommandMode::BtcPow) && !swarm_size_explicit {
         swarm_size = 4;
+    }
+    if matches!(mode, CommandMode::BtcPow) && !out_dir_explicit {
+        out_dir = "out/btc_pow_model".to_string();
     }
 
     Ok(CliArgs {
@@ -517,15 +561,19 @@ fn parse_args() -> Result<CliArgs, String> {
         quant_mode,
         loops,
         entropy_thresh,
+        difficulty_bits,
+        btc_blocks,
+        btc_samples,
     })
 }
 
 fn print_help() {
     println!(
-        "swarm-sort v0.7 — Platonic Reasoning Core, Live-Researched AI Model Builder, Frontier Inference, Code Factory & Kaggle GPU Bridge (Rust)\n\
+        "swarm-sort v0.8 — Autonomous Bitcoin PoW Explorer, Platonic Reasoning Core, Live-Researched AI Model Builder & Kaggle GPU Bridge (Rust)\n\
          \n\
          SUBCOMMANDS:\n\
            build           Plan & build an AI model from --request / --data / --auto-data (default)\n\
+           btc-pow         Run local-only Bitcoin PoW Header/Nonce Explorer & Reduced-Round SHA-256 Neural Cryptanalysis\n\
            reason          Run Weight-Tied Looped Small Reasoning Core + Entropy-Gated Tool/Knowledge Runtime\n\
            platonic-bench  Benchmark Platonic Representation Alignment (Linear CKA, Mutual k-NN, Student vs Teacher)\n\
            quant-bench     Benchmark selective precision quantization (ternary158 / int2 / int8) on an exported model\n\
@@ -539,6 +587,12 @@ fn print_help() {
            generate        Generate text from an exported Transformer LM JSON (supports --speculative DSpine)\n\
            factory         Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
            probe           Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
+         \n\
+         BITCOIN POW EXPLORER & CRYPTANALYSIS FLAGS (v0.8, 100% local):\n\
+           --difficulty-bits <N>                   Leading-zero difficulty bits per block, clamped 4..=20 (default: 12)\n\
+           --blocks <N>                            Number of autonomous candidate block headers to mine (default: 3)\n\
+           --samples <N>                           Balanced 50/50 dataset size per Avalanche Ladder rung (default: 600)\n\
+           --out-dir <DIR>                         Output directory for models & benchmark JSON (default: out/btc_pow_model)\n\
          \n\
          PLATONIC REASONING CORE FLAGS (v0.7):\n\
            --loops <N>                             Weight-tied latent thinking loops for `reason` (default: 4)\n\
@@ -576,7 +630,7 @@ fn print_help() {
            --roster <auto|core4|elemental8|dynamic> Elemental swarm topology (default: auto)\n\
            --llm-calls <N|all>                     Live cloud LLM call cap (default: 16)\n\
            --offline                               Skip cloud LLM APIs (deterministic local-tcb only)\n\
-           --out-dir <DIR>                         Output directory for factory / Kaggle runs\n\
+           --out-dir <DIR>                         Output directory for factory / Kaggle / btc-pow runs\n\
            -v, --verbose                           Print detailed step / Kaggle log output"
     );
 }
@@ -758,6 +812,22 @@ fn run_kaggle_build_cmd(
     args: &CliArgs,
     pool: &ProviderPool,
 ) -> Result<(), String> {
+    for (field, val) in [
+        ("request", Some(request)),
+        ("slug", args.kaggle_slug.as_deref()),
+        ("kaggle-dataset", args.kaggle_dataset.as_deref()),
+        ("hf-dataset", args.hf_dataset.as_deref()),
+        ("data", args.data_path.as_deref()),
+    ] {
+        if let Some(s) = val {
+            if is_btc_pow_request(s) {
+                return Err(format!(
+                    "refusing to run cryptocurrency/PoW workload on Kaggle (matched --{field}; Kaggle AUP prohibits crypto mining). Use local `swarm-sort btc-pow` instead."
+                ));
+            }
+        }
+    }
+
     let arch = explicit_arch.unwrap_or_else(|| resolve_kaggle_arch(request, args.arch, dossier));
     let mut kaggle_ds = args.kaggle_dataset.clone();
     let mut hf_ds = args.hf_dataset.clone();
@@ -1297,6 +1367,153 @@ fn run_platonic_bench_cmd(args: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_btc_pow_cmd(
+    family_override: Option<ModelFamily>,
+    existing_dossier: Option<&ResearchDossier>,
+    args: &CliArgs,
+    pool: &ProviderPool,
+) -> Result<(), String> {
+    let family = family_override.unwrap_or(match args.arch {
+        RequestedArch::Mlp => ModelFamily::Mlp,
+        RequestedArch::Conv1d => ModelFamily::Conv1d,
+        RequestedArch::Moe | RequestedArch::Auto => ModelFamily::Moe,
+        RequestedArch::TransformerLm | RequestedArch::PlatonicCore => ModelFamily::Moe,
+    });
+    let out_dir = if args.out_dir_explicit {
+        args.out_dir.clone()
+    } else {
+        "out/btc_pow_model".to_string()
+    };
+
+    if let Some(d) = existing_dossier {
+        let dossier_path = format!("{out_dir}/research_dossier.json");
+        write_artifact_file(&dossier_path, &d.to_json(), "research dossier");
+    } else if args.live_research && !args.offline {
+        let q = args
+            .request
+            .as_deref()
+            .unwrap_or("reduced-round SHA-256 neural cryptanalysis Bitcoin proof-of-work");
+        let dossier = run_live_research(q, pool, args.timeout_secs);
+        print_research_dossier(&dossier);
+        let dossier_path = format!("{out_dir}/research_dossier.json");
+        write_artifact_file(&dossier_path, &dossier.to_json(), "research dossier");
+    }
+
+    let cfg = BtcPowConfig {
+        family,
+        difficulty_bits: args.difficulty_bits.clamp(4, 20),
+        num_blocks: args.btc_blocks.max(1),
+        n_samples: args.btc_samples.max(40),
+        swarm_size: args.swarm_size.max(2),
+        passes: args.passes.unwrap_or(4).max(1),
+        seed: args.seed,
+        roster_mode: args.roster_mode,
+    };
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v0.8 — Autonomous Bitcoin PoW Explorer & SHA-256 Cryptanalysis");
+    println!("  (100% Local Zero-Dependency Rust — NEVER routed to Kaggle GPUs)");
+    println!("==========================================================================");
+    println!(
+        "  Config:   family={} | difficulty={} bits | blocks={} | samples={} | swarm={} | passes={} | seed={}",
+        cfg.family.name(),
+        cfg.difficulty_bits,
+        cfg.num_blocks,
+        cfg.n_samples,
+        cfg.swarm_size,
+        cfg.passes,
+        cfg.seed
+    );
+    println!("--------------------------------------------------------------------------");
+
+    let output = run_btc_pow_pipeline(&cfg, pool);
+    let rep = &output.report;
+
+    println!(
+        "  [Genesis Block #0 Tier-0 Check] {} | lz={} bits (target=32) | {}",
+        if rep.genesis_verified { "PASS" } else { "FAIL" },
+        rep.genesis_leading_zero_bits,
+        rep.genesis_hash
+    );
+
+    println!("\n  [Cryptographic Avalanche Ladder — 36-bit Header/Nonce Features]");
+    println!("  ------------------------------------------------------------------------");
+    println!(
+        "  {:<24} | {:>6} | {:>7} | {:>7} | {:>7} | {:>6} | {}",
+        "Rung", "Rounds", "TestAcc", "Edge", "Loss", "Params", "Champion Arch"
+    );
+    println!("  ------------------------------------------------------------------------");
+    for pt in &rep.avalanche_ladder {
+        println!(
+            "  {:<24} | {:>6} | {:>6.1}% | {:>+6.1}% | {:>7.4} | {:>6} | {}",
+            pt.label,
+            pt.rounds,
+            pt.test_acc * 100.0,
+            pt.edge_over_random * 100.0,
+            pt.test_loss,
+            pt.param_count,
+            pt.arch_summary
+        );
+    }
+
+    println!(
+        "\n  [Autonomous PoW Block Explorer — AI-Guided vs. Brute-Force ({}-bit target)]",
+        rep.difficulty_bits
+    );
+    println!("  ------------------------------------------------------------------------");
+    for b in &rep.discovered_blocks {
+        println!(
+            "  Block #{} | bits=0x{:08x} | lz={} | target={} | nonce={} | p_hit={:.3}",
+            b.height,
+            b.bits_compact,
+            b.leading_zero_bits,
+            if b.meets_compact_target { "PASS" } else { "FAIL" },
+            b.valid_nonce,
+            b.ai_predicted_hit_prob
+        );
+        println!("    pow_hash:   {}", b.pow_hash_hex);
+        println!(
+            "    AI-Guided:  {} attempts in {:.2} ms | Brute-Force: {} attempts in {:.2} ms (nonce={})",
+            b.attempts, b.elapsed_ms, b.bruteforce_attempts, b.bruteforce_elapsed_ms, b.bruteforce_nonce
+        );
+    }
+
+    println!("\n  ------------------------------------------------------------------------");
+    println!(
+        "  Mean Attempts : AI-Guided {:.1} vs Brute-Force {:.1} (theory E[attempts]={})",
+        rep.ai_mean_attempts,
+        rep.bruteforce_mean_attempts,
+        1u64 << rep.difficulty_bits
+    );
+    println!(
+        "  Throughput    : AI-Guided {:.0} H/s vs Brute-Force {:.0} H/s",
+        rep.ai_hashes_per_sec, rep.bruteforce_hashes_per_sec
+    );
+    println!("  Verdict       : {}", rep.honest_verdict);
+    println!("  Total Runtime : {:.1} ms", rep.total_elapsed_ms);
+    println!("==========================================================================");
+
+    let full64_path = format!("{out_dir}/btc_pow_full64_model.json");
+    let r4_path = format!("{out_dir}/btc_pow_reduced_r4_model.json");
+    let bench_path = format!("{out_dir}/btc_pow_benchmark.json");
+    write_artifact_file(
+        &full64_path,
+        &output.full64_model.to_json(),
+        "full 64-round Bitcoin PoW policy model",
+    );
+    write_artifact_file(
+        &r4_path,
+        &output.reduced_r4_model.to_json(),
+        "reduced-round (R=4) SHA-256 neural cryptanalysis model",
+    );
+    write_artifact_file(
+        &bench_path,
+        &rep.to_json(),
+        "Bitcoin PoW benchmark report",
+    );
+    Ok(())
+}
+
 fn run_native_vector(
     family: ModelFamily,
     task: &TaskKind,
@@ -1694,6 +1911,11 @@ fn main() {
                 .request
                 .as_deref()
                 .unwrap_or("build a GPU-accelerated sparse MoE classifier on Kaggle");
+            if is_btc_pow_request(req) {
+                return fail_exit(
+                    "Bitcoin PoW / SHA-256 mining workloads are strictly local-only and never pushed to Kaggle — run `swarm-sort btc-pow` locally instead.",
+                );
+            }
             let dossier = if args.live_research {
                 let d = run_live_research(req, &pool, args.timeout_secs);
                 print_research_dossier(&d);
@@ -1704,6 +1926,7 @@ fn main() {
             };
             run_kaggle_build_cmd(req, None, dossier.as_ref(), &args, &pool)
         }
+        CommandMode::BtcPow => run_btc_pow_cmd(None, None, &args, &pool),
         CommandMode::Predict => run_predict(&args),
         CommandMode::Generate => run_generate(&args),
         CommandMode::QuantBench => run_quant_bench(&args),
@@ -1860,6 +2083,8 @@ fn main() {
 
                 if let ResolvedPlan::KaggleGpu { arch } = bp.plan {
                     run_kaggle_build_cmd(req, Some(arch), dossier.as_ref(), &args, &pool)
+                } else if let ResolvedPlan::BtcPowModel { family } = bp.plan {
+                    run_btc_pow_cmd(Some(family), dossier.as_ref(), &args, &pool)
                 } else {
                     let needed_kind = match bp.plan {
                         ResolvedPlan::NativeTransformerLm { .. } => DatasetDownloadKind::TextCorpus,
@@ -1923,7 +2148,7 @@ fn main() {
                                     *data_csv = Some(dp.clone());
                                 }
                             }
-                            ResolvedPlan::KaggleGpu { .. } => {}
+                            ResolvedPlan::KaggleGpu { .. } | ResolvedPlan::BtcPowModel { .. } => {}
                         }
                     }
 
@@ -1948,6 +2173,9 @@ fn main() {
                         ),
                         ResolvedPlan::KaggleGpu { arch } => {
                             run_kaggle_build_cmd(req, Some(arch), dossier.as_ref(), &args, &pool)
+                        }
+                        ResolvedPlan::BtcPowModel { family } => {
+                            run_btc_pow_cmd(Some(family), dossier.as_ref(), &args, &pool)
                         }
                     }
                 }

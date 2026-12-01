@@ -1282,6 +1282,28 @@ pub fn run_kaggle_build(
     dossier: Option<&ResearchDossier>,
     pool: &ProviderPool,
 ) -> Result<KaggleBuildSummary, String> {
+    // Immutable Tier-0 Kaggle ToS backstop: block any crypto mining / PoW workload regardless of CLI path.
+    let blocked_field = [
+        ("request", Some(cfg.request.as_str())),
+        ("slug", cfg.slug.as_deref()),
+        ("kaggle_dataset", cfg.kaggle_dataset.as_deref()),
+        ("hf_dataset", cfg.hf_dataset.as_deref()),
+    ]
+    .into_iter()
+    .find_map(|(k, v)| v.filter(|s| crate::spec::is_btc_pow_request(s)).map(|_| k))
+    .or_else(|| {
+        cfg.local_data_path
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .filter(|s| crate::spec::is_btc_pow_request(s))
+            .map(|_| "local_data_path")
+    });
+    if let Some(field) = blocked_field {
+        return Err(format!(
+            "refusing to run cryptocurrency/PoW workload on Kaggle (matched '{field}'; Kaggle AUP prohibits crypto mining). Use local `swarm-sort btc-pow` instead."
+        ));
+    }
+
     let kaggle_cli = find_kaggle_cli();
     let username = if cfg.dry_run {
         kaggle_cli

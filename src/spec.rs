@@ -80,6 +80,68 @@ pub enum ResolvedPlan {
     KaggleGpu {
         arch: KaggleModelArch,
     },
+    BtcPowModel {
+        family: ModelFamily,
+    },
+}
+
+/// Returns `true` when text (a request, slug, dataset ID, or file path) targets
+/// Bitcoin/cryptocurrency mining, proof-of-work nonce search, or SHA-256 cryptanalysis.
+/// Such workloads are strictly local-only and MUST NEVER be routed or pushed to Kaggle.
+pub fn is_btc_pow_request(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if low.contains("proof-of-work") || low.contains("proof of work") {
+        return true;
+    }
+
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_word = |needle: &str| words.iter().any(|&w| w == needle);
+
+    let direct_block = has_word("bitcoin")
+        || has_word("btc")
+        || has_word("pow")
+        || has_word("nonce")
+        || has_word("nonces")
+        || has_word("mining")
+        || has_word("miner")
+        || has_word("miners")
+        || has_word("cryptominer")
+        || has_word("cryptomining")
+        || has_word("hashrate")
+        || has_word("hashcash")
+        || has_word("stratum")
+        || has_word("ethash")
+        || has_word("randomx")
+        || has_word("xmrig");
+
+    let has_mine_crypto = has_word("mine")
+        && (has_word("crypto")
+            || has_word("cryptocurrency")
+            || has_word("coin")
+            || has_word("coins")
+            || has_word("block")
+            || has_word("blocks")
+            || has_word("hash")
+            || has_word("hashes")
+            || has_word("sha256")
+            || low.contains("sha-256")
+            || has_word("ethereum")
+            || has_word("monero"));
+
+    let has_sha_crypt = (has_word("sha256") || low.contains("sha-256"))
+        && (has_word("cryptanalysis")
+            || has_word("avalanche")
+            || has_word("block")
+            || has_word("blocks")
+            || has_word("header")
+            || has_word("headers")
+            || low.contains("reduced-round")
+            || low.contains("reduced round"));
+
+    direct_block || has_mine_crypto || has_sha_crypt
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +168,34 @@ pub fn plan_blueprint(
         .and_then(|p| Path::new(p).extension())
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
+
+    // Hard Tier-0 Safety Guard: Bitcoin PoW / SHA-256 nonce exploration is ALWAYS local-only
+    // and NEVER routed to Kaggle GPUs regardless of backend hints or prompt phrasing.
+    if is_btc_pow_request(request) {
+        let family = match arch_hint {
+            RequestedArch::Mlp => ModelFamily::Mlp,
+            RequestedArch::Conv1d => ModelFamily::Conv1d,
+            RequestedArch::Moe => ModelFamily::Moe,
+            _ => {
+                if low.contains("mlp") || low.contains("dense") {
+                    ModelFamily::Mlp
+                } else if low.contains("conv") || low.contains("cnn") {
+                    ModelFamily::Conv1d
+                } else {
+                    ModelFamily::Moe
+                }
+            }
+        };
+        return ModelBlueprint {
+            request: request.to_string(),
+            plan: ResolvedPlan::BtcPowModel { family },
+            planned_by: "local-tcb-guard".to_string(),
+            rationale: format!(
+                "Local-only Autonomous Bitcoin PoW Explorer & Reduced-Round SHA-256 Neural Cryptanalysis ({}; never routed to Kaggle)",
+                family.name()
+            ),
+        };
+    }
 
     let wants_kaggle = backend_hint == BuildBackend::Kaggle
         || (backend_hint == BuildBackend::Auto
@@ -389,5 +479,109 @@ pub fn plan_blueprint(
         },
         planned_by: "local-tcb".to_string(),
         rationale: format!("Selected Native {} architecture", default_family.name()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn btc_pow_requests_route_locally_and_never_to_kaggle() {
+        let pool = ProviderPool::from_env(false, Some(0), 5);
+        let bp = plan_blueprint(
+            "build an AI model to explore Bitcoin proof-of-work headers and nonces",
+            None,
+            BuildBackend::Auto,
+            RequestedArch::Auto,
+            None,
+            None,
+            &pool,
+        );
+        assert!(matches!(
+            bp.plan,
+            ResolvedPlan::BtcPowModel {
+                family: ModelFamily::Moe
+            }
+        ));
+
+        // Even with explicit Kaggle backend hint & prompt mention, PoW MUST stay local.
+        let guarded = plan_blueprint(
+            "mine bitcoin proof-of-work nonces on kaggle t4 gpu using mlp",
+            None,
+            BuildBackend::Kaggle,
+            RequestedArch::Auto,
+            None,
+            None,
+            &pool,
+        );
+        assert!(matches!(
+            guarded.plan,
+            ResolvedPlan::BtcPowModel {
+                family: ModelFamily::Mlp
+            }
+        ));
+
+        // Verify all bypass phrases caught by Tier-0 audit are strictly blocked from Kaggle.
+        for blocked in [
+            "crypto mining on gpu",
+            "cryptocurrency mining",
+            "ethereum mining",
+            "monero mining",
+            "mine crypto",
+            "gpu miner",
+            "predict winning block nonces",
+            "nonce mining",
+            "nonce search",
+            "mine sha256 blocks",
+            "sha-256 miner",
+            "train a pow classifier",
+            "gpu pow solver",
+            "btc-miner",
+            "btc_nonces.csv",
+        ] {
+            assert!(
+                is_btc_pow_request(blocked),
+                "expected Kaggle guard to block '{blocked}'"
+            );
+        }
+
+        // Verify benign ML workloads with 'power'/'powder' do not false-positive.
+        for allowed in [
+            "predict solar power grid output on kaggle gpu",
+            "classify milk powder quality tabular csv",
+            "build a sparse MoE heart failure risk classifier on Kaggle GPU",
+            "build a causal transformer language model for short stories",
+        ] {
+            assert!(
+                !is_btc_pow_request(allowed),
+                "unexpected false positive on '{allowed}'"
+            );
+        }
+
+        // Verify hard Tier-0 backstop inside run_kaggle_build blocks slug/data bypasses.
+        let bad_cfg = crate::kaggle_bridge::KaggleBuildConfig {
+            request: "build a clean tabular classifier".to_string(),
+            arch: crate::kaggle_bridge::KaggleModelArch::Mlp,
+            accelerator: crate::kaggle_bridge::KaggleAccelerator::NvidiaTeslaT4,
+            is_private: true,
+            enable_internet: true,
+            kaggle_dataset: None,
+            hf_dataset: None,
+            local_data_path: Some(std::path::PathBuf::from("btc_nonces.csv")),
+            slug: Some("btc-miner".to_string()),
+            swarm_size: 2,
+            passes: 1,
+            epochs_per_step: Some(2),
+            rounds: 1,
+            timeout_secs: 60,
+            poll_interval_secs: 5,
+            dry_run: true,
+            out_dir: std::env::temp_dir().join("swarm_sort_kaggle_block_test"),
+            seed: 42,
+            research_brief: None,
+            verbose: false,
+        };
+        assert!(crate::kaggle_bridge::run_kaggle_build(&bad_cfg, None, &pool).is_err());
     }
 }

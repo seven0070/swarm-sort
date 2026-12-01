@@ -1,8 +1,8 @@
 [package]
 name = "swarm-sort"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
-description = "Live-Researched Hybrid Elemental Swarm Sort AI Model Builder (v0.7 Platonic Representation Alignment, Weight-Tied Looped Small Reasoning Core, Entropy-Gated Tool Runtime, Selective MoE Quantization, DSpine Speculative Drafting & Kaggle GPU Bridge)"
+description = "Live-Researched Hybrid Elemental Swarm Sort AI Model Builder (v0.8 Autonomous Bitcoin PoW Explorer & Reduced-Round SHA-256 Neural Cryptanalysis, Platonic Representation Alignment, Weight-Tied Looped Small Reasoning Core, Selective MoE Quantization, DSpine Speculative Drafting & Kaggle GPU Bridge)"
 
 [profile.release]
 opt-level = 3
