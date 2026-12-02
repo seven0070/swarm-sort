@@ -1,6 +1,12 @@
+#![forbid(unsafe_code)]
+
+pub mod algo_synth;
 pub mod autonomous_loop;
+pub mod autonomous_v2;
 pub mod avalanche_cl;
+pub mod btc_arch_evolve;
 pub mod btc_evolve;
+pub mod btc_mainnet;
 pub mod btc_pow;
 pub mod data_hub;
 pub mod dataset;
@@ -10,10 +16,13 @@ pub mod kaggle_bridge;
 pub mod knowledge_store;
 pub mod model;
 pub mod neat;
+pub mod op_evolution;
 pub mod pair;
 pub mod platonic;
+pub mod problem_gen;
 pub mod providers;
 pub mod reasoning_core;
+pub mod recovery;
 pub mod research_web;
 pub mod researcher;
 pub mod rng;

@@ -874,6 +874,31 @@ pub fn evaluate_search_policy(
     eval_full64_diff_bits: u32,
     seed: u64,
 ) {
+    evaluate_search_policy_with_fixed_hps(
+        prog,
+        gromo_model,
+        neat_champ,
+        r4_template,
+        full64_template,
+        eval_r4_batches,
+        eval_full64_diff_bits,
+        seed,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_search_policy_with_fixed_hps(
+    prog: &mut SearchPolicyProgram,
+    gromo_model: &NeuralModel,
+    neat_champ: &NeatGenome,
+    r4_template: &BlockHeader,
+    full64_template: &BlockHeader,
+    eval_r4_batches: usize,
+    eval_full64_diff_bits: u32,
+    seed: u64,
+    fixed_full64_hps: Option<f64>,
+) {
     prog.clamp_tier0_bounds();
 
     // Regime 1: Real reduced-round R=4 top-k hit-rate enrichment across balanced nonce quadrants
@@ -992,7 +1017,10 @@ pub fn evaluate_search_policy(
     }
 
     let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
-    let full64_hps = attempts as f64 / elapsed_s;
+    let full64_hps = match fixed_full64_hps {
+        Some(h) if h.is_finite() && h > 0.0 => h,
+        _ => attempts as f64 / elapsed_s,
+    };
 
     // Combined Dual-Regime score balancing R=4 neural enrichment and full-64 throughput + verification.
     let throughput_score = (1.0 + full64_hps / 25_000.0).ln().clamp(0.0, 4.0);
@@ -1414,11 +1442,21 @@ fn propose_mutated_policy_offline(
 /// Multi-island ShinkaEvolve self-improvement engine.
 pub struct ShinkaEngine {
     pub cfg: ShinkaConfig,
+    pub fixed_full64_hps: Option<f64>,
 }
 
 impl ShinkaEngine {
     pub fn new(cfg: ShinkaConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            fixed_full64_hps: None,
+        }
+    }
+
+    /// Optional deterministic full-64 throughput override for reproducible test harnesses.
+    pub fn with_fixed_full64_hps(mut self, hps: Option<f64>) -> Self {
+        self.fixed_full64_hps = hps;
+        self
     }
 
     /// Runs the iterative multi-island algorithmic self-improvement loop over
@@ -1539,7 +1577,7 @@ impl ShinkaEngine {
                 },
             };
 
-            evaluate_search_policy(
+            evaluate_search_policy_with_fixed_hps(
                 &mut seed_prog,
                 gromo_model,
                 neat_champ,
@@ -1548,6 +1586,7 @@ impl ShinkaEngine {
                 self.cfg.eval_r4_batches,
                 self.cfg.eval_full64_diff_bits,
                 self.cfg.seed,
+                self.fixed_full64_hps,
             );
             seed_prog.behavior_signature =
                 probes.compute_signature(&seed_prog, gromo_model, neat_champ);
@@ -1647,7 +1686,7 @@ impl ShinkaEngine {
                 propose_mutated_policy_offline(&parent, &inspirations, new_id, gen, iter, &mut rng)
             };
 
-            evaluate_search_policy(
+            evaluate_search_policy_with_fixed_hps(
                 &mut candidate,
                 gromo_model,
                 neat_champ,
@@ -1656,6 +1695,7 @@ impl ShinkaEngine {
                 self.cfg.eval_r4_batches,
                 self.cfg.eval_full64_diff_bits,
                 self.cfg.seed,
+                self.fixed_full64_hps,
             );
             candidate.behavior_signature =
                 probes.compute_signature(&candidate, gromo_model, neat_champ);
@@ -1981,7 +2021,8 @@ mod tests {
             eval_r4_batches: 6,
             eval_full64_diff_bits: 7,
             seed: 42,
-        });
+        })
+        .with_fixed_full64_hps(Some(500_000.0));
         let rep = shinka.evolve(&model, &neat.champion, &template, &pool);
 
         assert_eq!(rep.history.len(), 8);

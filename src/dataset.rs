@@ -178,38 +178,54 @@ impl Dataset {
         let mut val = all.split_off(train_end);
         let mut train = all;
 
-        // Fit z-score normalization ONLY on train split.
+        // Fit z-score normalization ONLY on train split with explicit finiteness guards.
         let mut norm_mean = vec![0.0; input_dim];
         for s in &train {
             for i in 0..input_dim {
                 norm_mean[i] += s.features[i];
             }
         }
-        for m in &mut norm_mean {
+        for (i, m) in norm_mean.iter_mut().enumerate() {
             *m /= train.len() as f64;
+            if !m.is_finite() {
+                return Err(format!("CSV feature column {i} produced non-finite mean"));
+            }
         }
         let mut norm_std = vec![0.0; input_dim];
         for s in &train {
             for i in 0..input_dim {
                 let d = s.features[i] - norm_mean[i];
-                norm_std[i] += d * d;
+                let sq = d * d;
+                if !sq.is_finite() {
+                    return Err(format!("CSV feature column {i} overflowed variance calculation"));
+                }
+                norm_std[i] += sq;
             }
         }
-        for sd in &mut norm_std {
-            let v = (*sd / train.len() as f64).sqrt();
-            *sd = if v < 1e-6 { 1.0 } else { v };
+        for (i, sd) in norm_std.iter_mut().enumerate() {
+            let var = *sd / train.len() as f64;
+            if !var.is_finite() || var < 0.0 {
+                return Err(format!("CSV feature column {i} produced non-finite variance"));
+            }
+            let v = var.sqrt();
+            *sd = if !v.is_finite() || v < 1e-6 { 1.0 } else { v };
         }
 
-        let apply_norm = |samples: &mut [Sample]| {
+        let apply_norm = |samples: &mut [Sample]| -> Result<(), String> {
             for s in samples {
                 for i in 0..input_dim {
-                    s.features[i] = (s.features[i] - norm_mean[i]) / norm_std[i];
+                    let scaled = (s.features[i] - norm_mean[i]) / norm_std[i];
+                    if !scaled.is_finite() {
+                        return Err(format!("CSV normalization produced non-finite value in column {i}"));
+                    }
+                    s.features[i] = scaled;
                 }
             }
+            Ok(())
         };
-        apply_norm(&mut train);
-        apply_norm(&mut val);
-        apply_norm(&mut test);
+        apply_norm(&mut train)?;
+        apply_norm(&mut val)?;
+        apply_norm(&mut test)?;
 
         Ok(Self {
             name: format!("CSV Dataset ({})", path.display()),
