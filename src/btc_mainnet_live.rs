@@ -748,10 +748,10 @@ pub struct LiveMainnetTemplate {
 }
 
 impl LiveMainnetTemplate {
-    /// Builds a consensus-valid BIP-34 coinbase transaction paying `coinbase_value_sats`
-    /// directly to `self.wallet.script_pubkey` and appending the optional BIP-141 0-sat
-    /// `OP_RETURN` SegWit witness commitment output when present (NB-1).
-    pub fn build_coinbase_tx(&self, extra_nonce2: u64) -> Vec<u8> {
+    /// Builds the non-witness (stripped) BIP-34 coinbase serialization used to compute the
+    /// consensus coinbase `txid` for header Merkle roots (even when BIP-141 witness commitment
+    /// output `vout[1]` is present).
+    fn build_coinbase_tx_stripped(&self, extra_nonce2: u64) -> Vec<u8> {
         build_coinbase_tx_with_witness_commitment(
             self.height,
             b"SWM3",
@@ -761,6 +761,36 @@ impl LiveMainnetTemplate {
             b"/swarm-sort-v3/",
             self.default_witness_commitment.as_deref(),
         )
+    }
+
+    /// Builds a consensus-valid BIP-34 coinbase transaction paying `coinbase_value_sats`
+    /// directly to `self.wallet.script_pubkey`.
+    ///
+    /// When `self.default_witness_commitment` is present (and non-empty), appends the BIP-141
+    /// 0-sat `OP_RETURN` witness commitment output AND serializes full BIP-144 SegWit framing
+    /// (`marker = 0x00, flag = 0x01` + witness stack `0x01 0x20 0x00*32` reserved value) ready
+    /// for `submitblock`.
+    pub fn build_coinbase_tx(&self, extra_nonce2: u64) -> Vec<u8> {
+        let stripped = self.build_coinbase_tx_stripped(extra_nonce2);
+        let has_wc = self
+            .default_witness_commitment
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        if !has_wc || stripped.len() < 8 {
+            return stripped;
+        }
+        // Wrap stripped coinbase (`nVersion[4] || body || nLockTime[4]`) in BIP-144 SegWit framing:
+        // `nVersion[4] || 0x00 0x01 || body || 0x01 0x20 0x00*32 || nLockTime[4]`
+        let mut segwit = Vec::with_capacity(stripped.len() + 2 + 34);
+        segwit.extend_from_slice(&stripped[0..4]);
+        segwit.push(0x00); // BIP-144 marker
+        segwit.push(0x01); // BIP-144 flag
+        segwit.extend_from_slice(&stripped[4..stripped.len() - 4]);
+        segwit.push(0x01); // 1 witness stack item for coinbase input 0
+        segwit.push(0x20); // 32-byte witness reserved value
+        segwit.extend_from_slice(&[0u8; 32]);
+        segwit.extend_from_slice(&stripped[stripped.len() - 4..]);
+        segwit
     }
 
     /// Precomputes the exact Bitcoin Core right-sibling Merkle branches for index 0
@@ -796,11 +826,11 @@ impl LiveMainnetTemplate {
     }
 
     /// Builds an exact 80-byte [`BlockHeader`] from this template for `(extra_nonce2,
-    /// version_roll, nonce)`, using `compute_merkle_root` across the coinbase and all
-    /// included mempool txids.
+    /// version_roll, nonce)`, using `compute_merkle_root` across the stripped coinbase `txid`
+    /// and all included mempool txids.
     pub fn build_header(&self, extra_nonce2: u64, version_roll: u16, nonce: u32) -> BlockHeader {
-        let coinbase_tx = self.build_coinbase_tx(extra_nonce2);
-        let coinbase_hash = sha256d(&coinbase_tx);
+        let coinbase_tx_stripped = self.build_coinbase_tx_stripped(extra_nonce2);
+        let coinbase_hash = sha256d(&coinbase_tx_stripped);
         let mut all_hashes = Vec::with_capacity(1 + self.tx_hashes_internal.len());
         all_hashes.push(coinbase_hash);
         all_hashes.extend_from_slice(&self.tx_hashes_internal);
@@ -825,8 +855,8 @@ impl LiveMainnetTemplate {
         version_roll: u16,
         nonce: u32,
     ) -> BlockHeader {
-        let coinbase_tx = self.build_coinbase_tx(extra_nonce2);
-        let coinbase_hash = sha256d(&coinbase_tx);
+        let coinbase_tx_stripped = self.build_coinbase_tx_stripped(extra_nonce2);
+        let coinbase_hash = sha256d(&coinbase_tx_stripped);
         let merkle_root = compute_merkle_root_from_branches(coinbase_hash, branches);
         let version = apply_bip320_version_roll(self.version, BIP320_VERSION_MASK, version_roll);
 
@@ -873,11 +903,22 @@ impl LiveMainnetTemplate {
 
 fn validate_http_url(url: &str) -> Result<(), String> {
     let u = url.trim();
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
-        return Err("URL must begin with http:// or https://".to_string());
-    }
+    let after_scheme = u
+        .strip_prefix("http://")
+        .or_else(|| u.strip_prefix("https://"))
+        .ok_or_else(|| "URL must begin with http:// or https://".to_string())?;
     if u.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err("URL contains forbidden control characters".to_string());
+    }
+    let authority = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err("URL authority (host) cannot be empty".to_string());
+    }
+    if authority.contains('@') {
+        return Err("URL authority must not contain embedded '@' userinfo".to_string());
     }
     Ok(())
 }
@@ -1296,6 +1337,9 @@ fn stratum_v1_connect_and_fetch_job_with_diff(
     if endpoint.is_empty() {
         return Err("Stratum host:port cannot be empty".to_string());
     }
+    if endpoint.contains('@') {
+        return Err("Stratum host:port must not contain '@' userinfo".to_string());
+    }
 
     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(2, 60));
     let mut addrs = endpoint
@@ -1560,11 +1604,15 @@ pub fn decode_bip34_height_from_coinb1(coinb1: &[u8]) -> Option<u32> {
     // Skip scriptSig length byte (CompactSize <= 100 fits in 1 byte)
     let _script_len = *coinb1.get(off)?;
     off += 1;
-    let push_len = *coinb1.get(off)? as usize;
+    let opcode = *coinb1.get(off)?;
     off += 1;
-    if push_len == 0 {
+    if opcode == 0x00 {
         return Some(0);
     }
+    if (0x51..=0x60).contains(&opcode) {
+        return Some((opcode - 0x50) as u32);
+    }
+    let push_len = opcode as usize;
     if push_len > 5 || coinb1.len() < off + push_len {
         return None;
     }
@@ -3892,8 +3940,8 @@ mod tests {
         let big_hex = serialize_full_block_hex(&hdr, &cb, &many_txs);
         assert_eq!(&big_hex[160..166], "fdfd00");
 
-        // BIP-34 height round-trip decoding from Stratum coinb1
-        for h in [0u32, 127, 128, 227_836, 840_000, 978_398] {
+        // BIP-34 height round-trip decoding from Stratum coinb1 (including OP_0 and OP_1..OP_16)
+        for h in [0u32, 1, 16, 17, 127, 128, 227_836, 840_000, 978_398] {
             let job = StratumJob::from_template(h, compact_bits_for_leading_zeros(10), 123);
             assert_eq!(decode_bip34_height_from_coinb1(&job.coinb1), Some(h));
         }
@@ -4227,11 +4275,29 @@ mod tests {
             cb.windows(wc_bytes.len()).any(|w| w == wc_bytes.as_slice()),
             "coinbase must include BIP-141 witness commitment OP_RETURN script"
         );
+        // A2-MAJOR-4: SegWit GBT coinbase MUST include BIP-144 marker+flag (0x00, 0x01)
+        // and 32-byte zero witness reserved value stack right before nLockTime!
+        assert_eq!(&cb[4..6], &[0x00, 0x01], "SegWit coinbase must carry BIP-144 marker/flag");
+        let wit_start = cb.len() - 4 - 34;
+        assert_eq!(cb[wit_start], 0x01, "coinbase witness stack must have 1 item");
+        assert_eq!(cb[wit_start + 1], 0x20, "coinbase witness reserved value must be 32 bytes");
+        assert_eq!(&cb[wit_start + 2..wit_start + 34], &[0u8; 32]);
+        // Header Merkle root must commit to the stripped coinbase txid (NOT wtxid!)
+        let cb_stripped = tpl.build_coinbase_tx_stripped(0);
+        let expected_merkle =
+            compute_merkle_root(&[sha256d(&cb_stripped), tpl.tx_hashes_internal[0]]);
+        assert_eq!(hdr.merkle_root, expected_merkle);
+
         let blk_hex = serialize_full_block_hex(&hdr, &cb, &tpl.raw_txs);
         let submit_res =
             submit_block_bitcoind_rpc(&rpc_url, "rpcuser_test", "rpcpass_secret", &blk_hex, 5)
                 .expect("submit_block_bitcoind_rpc must succeed");
         assert_eq!(submit_res, "accepted");
+
+        // Regression check: reject embedded '@' userinfo in URL authority
+        assert!(validate_http_url("http://user:pass@127.0.0.1:8332/").is_err());
+        assert!(validate_http_url("https://secret@example.com/api").is_err());
+        assert!(validate_http_url("http://127.0.0.1:8332/").is_ok());
 
         server_handle.join().unwrap();
     }

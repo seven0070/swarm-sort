@@ -298,10 +298,13 @@ pub fn encode_compact_size(n: u64) -> Vec<u8> {
     }
 }
 
-/// Encodes a block height as a minimally-encoded little-endian signed `CScriptNum` push per BIP-34.
+/// Encodes a block height as a minimally-encoded little-endian signed `CScriptNum` push per BIP-34
+/// (matching Bitcoin Core's `CScript() << nHeight`).
 ///
 /// Examples:
 /// - `0` -> `[0x00]` (`OP_0` / empty byte push)
+/// - `1..=16` -> `[0x51..=0x60]` (`OP_1`..`OP_16` minimal single-opcode push)
+/// - `17` -> `[0x01, 0x11]`
 /// - `127` -> `[0x01, 0x7f]`
 /// - `128` -> `[0x02, 0x80, 0x00]` (sign byte `0x00` keeps value positive)
 /// - `227_836` -> `[0x03, 0xfc, 0x79, 0x03]`
@@ -309,6 +312,9 @@ pub fn encode_compact_size(n: u64) -> Vec<u8> {
 pub fn encode_bip34_height_script(height: u32) -> Vec<u8> {
     if height == 0 {
         return vec![0x00];
+    }
+    if height <= 16 {
+        return vec![0x50 + (height as u8)];
     }
     let mut num_bytes = Vec::with_capacity(5);
     let mut v = height;
@@ -543,14 +549,14 @@ impl StratumJob {
     }
 
     /// Deterministically constructs a realistic Stratum v1 mining job honoring an explicit
-    /// negotiated `extranonce2_size` clamped to `4..=8` bytes.
+    /// negotiated `extranonce2_size` in `1..=32` bytes.
     pub fn from_template_with_en2_size(
         height: u32,
         bits: u32,
         extranonce2_size: usize,
         seed: u64,
     ) -> Self {
-        let en2_sz = extranonce2_size.clamp(4, 8);
+        let en2_sz = extranonce2_size.clamp(1, 32);
         let prev_hash_le = sha256d(
             format!("swarm-sort-v2:stratum:prev:height={height}:seed={seed}").as_bytes(),
         );
@@ -608,19 +614,53 @@ impl StratumJob {
         }
     }
 
-    /// Assembles the full serialized coinbase transaction for `extra_nonce2`, emitting exact
-    /// `self.extranonce2_size.clamp(4, 8)` bytes.
-    pub fn build_coinbase_tx(&self, extra_nonce2: u64) -> Vec<u8> {
-        let en2_sz = self.extranonce2_size.clamp(4, 8);
-        let en2_bytes = extra_nonce2.to_le_bytes();
+    /// Assembles the full serialized coinbase transaction using exact `extra_nonce2` bytes
+    /// (`coinb1 || extra_nonce1 || extra_nonce2 || coinb2`) without clamping or truncation.
+    pub fn build_coinbase_tx_bytes(&self, extra_nonce2: &[u8]) -> Vec<u8> {
         let mut tx = Vec::with_capacity(
-            self.coinb1.len() + self.extra_nonce1.len() + en2_sz + self.coinb2.len(),
+            self.coinb1.len() + self.extra_nonce1.len() + extra_nonce2.len() + self.coinb2.len(),
         );
         tx.extend_from_slice(&self.coinb1);
         tx.extend_from_slice(&self.extra_nonce1);
-        tx.extend_from_slice(&en2_bytes[..en2_sz]);
+        tx.extend_from_slice(extra_nonce2);
         tx.extend_from_slice(&self.coinb2);
         tx
+    }
+
+    /// Assembles the full serialized coinbase transaction for `extra_nonce2`, emitting exact
+    /// `self.extranonce2_size.clamp(1, 32)` bytes (zero-extending when `extranonce2_size > 8`).
+    pub fn build_coinbase_tx(&self, extra_nonce2: u64) -> Vec<u8> {
+        let en2_sz = self.extranonce2_size.clamp(1, 32);
+        let en2_le = extra_nonce2.to_le_bytes();
+        let mut en2_buf = vec![0u8; en2_sz];
+        let copy_len = en2_sz.min(8);
+        en2_buf[..copy_len].copy_from_slice(&en2_le[..copy_len]);
+        self.build_coinbase_tx_bytes(&en2_buf)
+    }
+
+    /// Builds an exact 80-byte [`BlockHeader`] for arbitrary-length `extra_nonce2` bytes,
+    /// `ntime_offset`, BIP-320 `version_roll`, and `nonce`.
+    pub fn build_header_with_en2_bytes(
+        &self,
+        extra_nonce2: &[u8],
+        ntime_offset: u32,
+        version_roll: u16,
+        nonce: u32,
+    ) -> BlockHeader {
+        let coinbase_tx = self.build_coinbase_tx_bytes(extra_nonce2);
+        let coinbase_hash = sha256d(&coinbase_tx);
+        let merkle_root = compute_merkle_root_from_branches(coinbase_hash, &self.merkle_branches);
+        let version = apply_bip320_version_roll(self.version, self.version_mask, version_roll);
+        let timestamp = self.ntime.wrapping_add(ntime_offset);
+
+        BlockHeader {
+            version,
+            prev_block_hash: self.prev_hash_le,
+            merkle_root,
+            timestamp,
+            bits: self.bits,
+            nonce,
+        }
     }
 
     /// Builds an exact 80-byte [`BlockHeader`] for the specified `extra_nonce2`, `ntime_offset`,
@@ -679,8 +719,12 @@ impl StratumJob {
         nonce: u32,
         version_bits: Option<u32>,
     ) -> String {
-        let en2_sz = self.extranonce2_size.clamp(4, 8);
-        let en2_hex = bytes_to_hex(&extra_nonce2.to_le_bytes()[..en2_sz]);
+        let en2_sz = self.extranonce2_size.clamp(1, 32);
+        let en2_le = extra_nonce2.to_le_bytes();
+        let mut en2_buf = vec![0u8; en2_sz];
+        let copy_len = en2_sz.min(8);
+        en2_buf[..copy_len].copy_from_slice(&en2_le[..copy_len]);
+        let en2_hex = bytes_to_hex(&en2_buf);
         match version_bits {
             Some(vbits) => format!(
                 "{{\"id\":4,\"method\":\"mining.submit\",\"params\":[\"{}\",\"{}\",\"{}\",\"{:08x}\",\"{:08x}\",\"{:08x}\"]}}",
@@ -984,9 +1028,17 @@ mod tests {
 
     #[test]
     fn bip34_height_coinbase_and_merkle_root_odd_even_and_branches() {
-        // Exact BIP-34 minimal CScriptNum height encodings
+        // Exact BIP-34 minimal CScriptNum height encodings (OP_0, OP_1..OP_16, and byte pushes)
         assert_eq!(encode_bip34_height_script(0), vec![0x00]);
-        assert_eq!(encode_bip34_height_script(1), vec![0x01, 0x01]);
+        for h in 1u32..=16 {
+            assert_eq!(
+                encode_bip34_height_script(h),
+                vec![0x50 + (h as u8)],
+                "BIP-34 height {h} must encode as minimal opcode OP_{h} (0x{:02x})",
+                0x50 + (h as u8)
+            );
+        }
+        assert_eq!(encode_bip34_height_script(17), vec![0x01, 0x11]);
         assert_eq!(encode_bip34_height_script(127), vec![0x01, 0x7f]);
         assert_eq!(encode_bip34_height_script(128), vec![0x02, 0x80, 0x00]);
         assert_eq!(encode_bip34_height_script(256), vec![0x02, 0x00, 0x01]);

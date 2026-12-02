@@ -23,7 +23,7 @@ use crate::algo_synth::{
 use crate::avalanche_cl::EwcAnchor;
 use crate::dataset::{Dataset, Sample};
 use crate::expr_vm::{
-    train_model_with_expr_rule, EvolvedActivationNet, ExprEngineArchive,
+    train_model_with_expr_rule, EvolvedActivationNet, EvolvedUpdateRule, ExprEngineArchive,
 };
 use crate::model::{Activation, HyperParams, Layer, ModelFamily, NeuralModel};
 use crate::op_evolution::{
@@ -679,7 +679,8 @@ pub struct PairedStats {
 
 impl PairedStats {
     pub fn from_deltas(deltas: &[f64]) -> Self {
-        let n = deltas.len();
+        let finite: Vec<f64> = deltas.iter().copied().filter(|d| d.is_finite()).collect();
+        let n = finite.len();
         if n == 0 {
             return Self {
                 n: 0,
@@ -695,7 +696,7 @@ impl PairedStats {
         let mut wins = 0usize;
         let mut ties = 0usize;
         let mut losses = 0usize;
-        for &d in deltas {
+        for &d in &finite {
             if d > 1e-6 {
                 wins += 1;
             } else if d < -1e-6 {
@@ -704,7 +705,8 @@ impl PairedStats {
                 ties += 1;
             }
         }
-        let mean_delta = deltas.iter().sum::<f64>() / (n as f64);
+        let raw_mean = finite.iter().sum::<f64>() / (n as f64);
+        let mean_delta = if raw_mean.is_finite() { raw_mean } else { 0.0 };
         if n < 2 {
             return Self {
                 n,
@@ -717,7 +719,7 @@ impl PairedStats {
                 losses,
             };
         }
-        let var = deltas
+        let var = finite
             .iter()
             .map(|&d| {
                 let diff = d - mean_delta;
@@ -725,9 +727,13 @@ impl PairedStats {
             })
             .sum::<f64>()
             / ((n - 1) as f64);
-        let sample_std = var.max(0.0).sqrt();
+        let sample_std = if var.is_finite() {
+            var.max(0.0).sqrt()
+        } else {
+            0.0
+        };
         let se = sample_std / (n as f64).sqrt();
-        let (t_stat, p_val) = if se <= 1e-15 {
+        let (t_stat, p_val) = if !se.is_finite() || se <= 1e-15 {
             if mean_delta.abs() <= 1e-15 {
                 (0.0, 1.0)
             } else {
@@ -736,7 +742,10 @@ impl PairedStats {
         } else {
             let t = mean_delta / se;
             let p = student_t_two_tailed_p(t, (n - 1) as f64);
-            (t, p)
+            (
+                if t.is_finite() { t } else { 0.0 },
+                if p.is_finite() { p } else { 1.0 },
+            )
         };
         Self {
             n,
@@ -751,18 +760,349 @@ impl PairedStats {
     }
 
     pub fn to_json(&self) -> String {
+        let san = |v: f64, fallback: f64| if v.is_finite() { v } else { fallback };
         format!(
             "{{\"n\":{},\"mean_delta\":{:.6},\"sample_std\":{:.6},\"t_stat\":{:.6},\"p_value_two_tailed\":{:.8},\"wins\":{},\"ties\":{},\"losses\":{}}}",
             self.n,
-            self.mean_delta,
-            self.sample_std,
-            self.t_stat,
-            self.p_value_two_tailed,
+            san(self.mean_delta, 0.0),
+            san(self.sample_std, 0.0).max(0.0),
+            san(self.t_stat, 0.0),
+            san(self.p_value_two_tailed, 1.0).clamp(0.0, 1.0),
             self.wins,
             self.ties,
             self.losses,
         )
     }
+}
+
+/// Executes [`train_model_with_algorithm`] and returns `(loss, actual_steps_executed)` so any
+/// early exit on non-finite loss/gradients or empty inputs is billed with 100% accuracy.
+pub(crate) fn train_model_with_algorithm_counted(
+    model: &mut NeuralModel,
+    samples: &[Sample],
+    steps: usize,
+    algo: &LearningAlgorithmProgram,
+    ewc: Option<&[(&[f64], &[f64], f64)]>,
+    seed: u64,
+) -> (f64, usize) {
+    let init_valid = !samples.is_empty()
+        && steps > 0
+        && model.param_count() > 0
+        && model.flatten_params().iter().all(|v| v.is_finite());
+    let before = model.adam_step;
+    let loss = train_model_with_algorithm(model, samples, steps, algo, ewc, seed);
+    let completed = model.adam_step.saturating_sub(before) as usize;
+    let executed = if !init_valid {
+        0
+    } else if completed >= steps {
+        completed
+    } else {
+        // Early break occurred after executing the backprop pass of step `completed`.
+        completed.saturating_add(1).min(steps)
+    };
+    (loss, executed)
+}
+
+/// Executes [`train_model_with_expr_rule`] and returns `(loss, actual_steps_executed)` so any
+/// early exit on non-finite loss/gradients or invalid programs is billed with 100% accuracy.
+pub(crate) fn train_model_with_expr_rule_counted(
+    model: &mut NeuralModel,
+    samples: &[Sample],
+    steps: usize,
+    rule: &EvolvedUpdateRule,
+    ewc: Option<&[(&[f64], &[f64], f64)]>,
+    seed: u64,
+) -> (f64, usize) {
+    let init_valid = !samples.is_empty()
+        && steps > 0
+        && model.param_count() > 0
+        && rule.program.validate().is_ok();
+    let before = model.adam_step;
+    let loss = train_model_with_expr_rule(model, samples, steps, rule, ewc, seed);
+    let completed = model.adam_step.saturating_sub(before) as usize;
+    let executed = if !init_valid {
+        0
+    } else if completed >= steps {
+        completed
+    } else {
+        completed.saturating_add(1).min(steps)
+    };
+    (loss, executed)
+}
+
+fn softmax_local(logits: &[f64]) -> Vec<f64> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let max_l = logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |a, b| a.max(b));
+    let mut exps: Vec<f64> = logits
+        .iter()
+        .map(|&l| (l - max_l).clamp(-60.0, 0.0).exp())
+        .collect();
+    let sum: f64 = exps.iter().sum::<f64>().max(1e-12);
+    for e in &mut exps {
+        *e /= sum;
+    }
+    exps
+}
+
+fn evolved_act_net_loss_and_grads(
+    net: &EvolvedActivationNet,
+    samples: &[Sample],
+    label_smoothing: f64,
+) -> (f64, Vec<f64>, Vec<bool>) {
+    let total = net.param_count();
+    let mut is_weight = Vec::with_capacity(total);
+    is_weight.extend(std::iter::repeat_n(true, net.w1.len()));
+    is_weight.extend(std::iter::repeat_n(false, net.b1.len()));
+    is_weight.extend(std::iter::repeat_n(true, net.w2.len()));
+    is_weight.extend(std::iter::repeat_n(false, net.b2.len()));
+    is_weight.extend(std::iter::repeat_n(true, net.w3.len()));
+    is_weight.extend(std::iter::repeat_n(false, net.b3.len()));
+
+    if samples.is_empty() {
+        return (0.0, vec![0.0; total], is_weight);
+    }
+
+    let mut dw1 = vec![0.0; net.w1.len()];
+    let mut db1 = vec![0.0; net.b1.len()];
+    let mut dw2 = vec![0.0; net.w2.len()];
+    let mut db2 = vec![0.0; net.b2.len()];
+    let mut dw3 = vec![0.0; net.w3.len()];
+    let mut db3 = vec![0.0; net.b3.len()];
+
+    let eps = if label_smoothing.is_finite() {
+        label_smoothing.clamp(0.0, 0.20)
+    } else {
+        0.0
+    };
+    let k_f = net.num_classes as f64;
+    let smooth_other = eps / k_f;
+    let smooth_true = (1.0 - eps) + smooth_other;
+
+    let mut a1 = vec![0.0; net.h1];
+    let mut d1_act = vec![0.0; net.h1];
+    let mut a2 = vec![0.0; net.h2];
+    let mut d2_act = vec![0.0; net.h2];
+    let mut logits = vec![0.0; net.num_classes];
+    let mut d_a2 = vec![0.0; net.h2];
+    let mut d_a1 = vec![0.0; net.h1];
+
+    let mut loss_sum = 0.0;
+    let inv_n = 1.0 / (samples.len() as f64);
+
+    for s in samples {
+        for i in 0..net.h1 {
+            let row = i * net.input_dim;
+            let mut z = net.b1[i];
+            for j in 0..net.input_dim.min(s.features.len()) {
+                z += net.w1[row + j] * s.features[j];
+            }
+            let (y, dy) = net.activation.eval_with_deriv(z);
+            a1[i] = y;
+            d1_act[i] = dy;
+        }
+        for i in 0..net.h2 {
+            let row = i * net.h1;
+            let mut z = net.b2[i];
+            for j in 0..net.h1 {
+                z += net.w2[row + j] * a1[j];
+            }
+            let (y, dy) = net.activation.eval_with_deriv(z);
+            a2[i] = y;
+            d2_act[i] = dy;
+        }
+        for c in 0..net.num_classes {
+            let row = c * net.h2;
+            let mut z = net.b3[c];
+            for j in 0..net.h2 {
+                z += net.w3[row + j] * a2[j];
+            }
+            logits[c] = if z.is_finite() { z.clamp(-80.0, 80.0) } else { 0.0 };
+        }
+
+        let probs = softmax_local(&logits);
+        for (c, &p) in probs.iter().enumerate() {
+            let target = if c == s.label {
+                smooth_true
+            } else {
+                smooth_other
+            };
+            loss_sum += -target * p.max(1e-12).ln();
+        }
+
+        for v in &mut d_a2 {
+            *v = 0.0;
+        }
+        for c in 0..net.num_classes {
+            let target = if c == s.label {
+                smooth_true
+            } else {
+                smooth_other
+            };
+            let d_logit = (probs[c] - target) * inv_n;
+            db3[c] += d_logit;
+            let row = c * net.h2;
+            for j in 0..net.h2 {
+                dw3[row + j] += d_logit * a2[j];
+                d_a2[j] += d_logit * net.w3[row + j];
+            }
+        }
+
+        for v in &mut d_a1 {
+            *v = 0.0;
+        }
+        for i in 0..net.h2 {
+            let d_z2 = d_a2[i] * d2_act[i];
+            db2[i] += d_z2;
+            let row = i * net.h1;
+            for j in 0..net.h1 {
+                dw2[row + j] += d_z2 * a1[j];
+                d_a1[j] += d_z2 * net.w2[row + j];
+            }
+        }
+
+        for i in 0..net.h1 {
+            let d_z1 = d_a1[i] * d1_act[i];
+            db1[i] += d_z1;
+            let row = i * net.input_dim;
+            for j in 0..net.input_dim.min(s.features.len()) {
+                dw1[row + j] += d_z1 * s.features[j];
+            }
+        }
+    }
+
+    let mut grads = Vec::with_capacity(total);
+    grads.extend_from_slice(&dw1);
+    grads.extend_from_slice(&db1);
+    grads.extend_from_slice(&dw2);
+    grads.extend_from_slice(&db2);
+    grads.extend_from_slice(&dw3);
+    grads.extend_from_slice(&db3);
+    (loss_sum * inv_n, grads, is_weight)
+}
+
+/// Trains [`EvolvedActivationNet`] with an [`EvolvedUpdateRule`] identically to
+/// [`EvolvedActivationNet::train_with_expr_rule`], returning `(loss, actual_steps_executed)` so
+/// any early exit on divergence is billed accurately.
+pub(crate) fn train_evolved_act_net_counted(
+    net: &mut EvolvedActivationNet,
+    samples: &[Sample],
+    steps: usize,
+    rule: &EvolvedUpdateRule,
+) -> (f64, usize) {
+    if samples.is_empty() || steps == 0 {
+        return (net.evaluate(samples).1, 0);
+    }
+    let mut clean_rule = rule.clone();
+    clean_rule.clamp_bounds();
+    if clean_rule.program.validate().is_err() {
+        return (net.evaluate(samples).1, 0);
+    }
+
+    let mut theta = net.flatten_params();
+    let n_params = theta.len();
+    let init_loss = net.evaluate(samples).1;
+    let mut best_theta = theta.clone();
+    let mut best_loss = if init_loss.is_finite() {
+        init_loss
+    } else {
+        f64::INFINITY
+    };
+
+    let mut m = vec![0.0; n_params];
+    let mut v = vec![0.0; n_params];
+    let b1 = clean_rule.beta1;
+    let b2 = clean_rule.beta2;
+    let mut steps_executed = 0usize;
+
+    for step_idx in 0..steps {
+        let step_frac = (step_idx as f64) / (steps.max(1) as f64);
+        let cos_mult = 0.30 + 0.70 * 0.5 * (1.0 + (PI * step_frac).cos());
+        let eff_lr = (clean_rule.lr * cos_mult).max(1e-5);
+
+        let (loss, mut grads, is_weight) =
+            evolved_act_net_loss_and_grads(net, samples, clean_rule.label_smoothing);
+        steps_executed = steps_executed.saturating_add(1);
+        if !loss.is_finite() || !grads.iter().all(|g| g.is_finite()) {
+            let _ = net.load_flat_params(&best_theta);
+            return (
+                if best_loss.is_finite() { best_loss } else { init_loss },
+                steps_executed,
+            );
+        }
+        if loss < best_loss {
+            best_loss = loss;
+            best_theta.copy_from_slice(&theta);
+        }
+
+        let grad_norm_raw = grads.iter().map(|g| g * g).sum::<f64>().sqrt();
+        if grad_norm_raw.is_finite() && grad_norm_raw > 5.0 {
+            let scale = 5.0 / grad_norm_raw;
+            for g in &mut grads {
+                *g *= scale;
+            }
+        }
+        let grad_norm = grad_norm_raw.min(5.0);
+        let param_norm = theta.iter().map(|w| w * w).sum::<f64>().sqrt().min(100.0);
+
+        let t = (step_idx + 1) as f64;
+        let bc1 = (1.0 - b1.powf(t)).max(1e-8);
+        let bc2 = (1.0 - b2.powf(t)).max(1e-8);
+        let keep = (1.0 - eff_lr * clean_rule.weight_decay).clamp(0.5, 1.0);
+
+        let mut ok = true;
+        for i in 0..n_params {
+            let g = grads[i];
+            m[i] = b1 * m[i] + (1.0 - b1) * g;
+            v[i] = b2 * v[i] + (1.0 - b2) * g * g;
+            let inputs = [
+                g,
+                m[i] / bc1,
+                v[i] / bc2,
+                theta[i],
+                eff_lr,
+                step_frac,
+                grad_norm,
+                param_norm,
+            ];
+            let delta_w = clean_rule.program.eval(&inputs).clamp(-0.5, 0.5);
+            let base_w = if is_weight[i] && clean_rule.weight_decay > 0.0 {
+                theta[i] * keep
+            } else {
+                theta[i]
+            };
+            let next_w = base_w - delta_w;
+            if !next_w.is_finite() || next_w.abs() > 1.0e4 {
+                ok = false;
+                break;
+            }
+            theta[i] = next_w;
+        }
+        if !ok || net.load_flat_params(&theta).is_err() {
+            let _ = net.load_flat_params(&best_theta);
+            return (
+                if best_loss.is_finite() { best_loss } else { init_loss },
+                steps_executed,
+            );
+        }
+    }
+
+    let final_loss = net.evaluate(samples).1;
+    let out_loss = if final_loss.is_finite() && final_loss <= best_loss {
+        final_loss
+    } else {
+        let _ = net.load_flat_params(&best_theta);
+        if best_loss.is_finite() {
+            best_loss
+        } else {
+            init_loss
+        }
+    };
+    (out_loss, steps_executed)
 }
 
 /// Per-task result for the 3-way blind unseen generalization benchmark.
@@ -920,7 +1260,6 @@ pub fn run_compute_matched_blind_suite(
         // --------------------------------------------------------------------
         // Contender 1: SingleShotStatic (MLP Tanh, 48 steps, baseline_adam)
         // --------------------------------------------------------------------
-        let single_shot_steps = 48usize;
         let mut s_rng = Rng::new(task_seed ^ 0x51A6_0001);
         let mut single_model = NeuralModel::new_seed_for_family(
             0,
@@ -935,10 +1274,10 @@ pub fn run_compute_matched_blind_suite(
             HyperParams::default(),
             &mut s_rng,
         );
-        train_model_with_algorithm(
+        let (_, single_shot_steps) = train_model_with_algorithm_counted(
             &mut single_model,
             train,
-            single_shot_steps,
+            48,
             &baseline_adam,
             None,
             task_seed ^ 0x51A6_0002,
@@ -966,7 +1305,7 @@ pub fn run_compute_matched_blind_suite(
             HyperParams::default(),
             &mut evo_rng,
         );
-        train_model_with_algorithm(
+        let (_, steps1) = train_model_with_algorithm_counted(
             &mut cand1,
             train,
             48,
@@ -974,7 +1313,7 @@ pub fn run_compute_matched_blind_suite(
             None,
             task_seed ^ 0xE703_0010,
         );
-        evolved_steps = evolved_steps.saturating_add(48);
+        evolved_steps = evolved_steps.saturating_add(steps1);
         let (mut best_val_acc, mut best_val_loss) =
             evaluate_model_unseen(&cand1, inner_val).unwrap_or((0.0, f64::INFINITY));
         let mut best_neural_seed = cand1.clone();
@@ -995,7 +1334,7 @@ pub fn run_compute_matched_blind_suite(
             HyperParams::default(),
             &mut evo_rng,
         );
-        train_model_with_expr_rule(
+        let (_, steps2) = train_model_with_expr_rule_counted(
             &mut cand2,
             train,
             48,
@@ -1003,7 +1342,7 @@ pub fn run_compute_matched_blind_suite(
             None,
             task_seed ^ 0xE703_0020,
         );
-        evolved_steps = evolved_steps.saturating_add(48);
+        evolved_steps = evolved_steps.saturating_add(steps2);
         if let Ok((acc, loss)) = evaluate_model_unseen(&cand2, inner_val) {
             if is_strict_val_better(acc, loss, best_val_acc, best_val_loss) {
                 best_val_acc = acc;
@@ -1023,8 +1362,8 @@ pub fn run_compute_matched_blind_suite(
             best_expr_act.clone(),
             &mut evo_rng,
         );
-        cand3.train_with_expr_rule(train, 48, &best_expr_rule);
-        evolved_steps = evolved_steps.saturating_add(48);
+        let (_, steps3) = train_evolved_act_net_counted(&mut cand3, train, 48, &best_expr_rule);
+        evolved_steps = evolved_steps.saturating_add(steps3);
         let (act_val_acc, act_val_loss) = cand3.evaluate(inner_val);
         if act_val_acc.is_finite()
             && act_val_loss.is_finite()
@@ -1064,15 +1403,19 @@ pub fn run_compute_matched_blind_suite(
             Activation::Tanh,
             Activation::Silu,
         ];
-        let base_per = evolved_steps / 5;
-        let rem_steps = evolved_steps % 5;
         let mut matched_steps_used = 0usize;
         let mut best_matched_model: Option<NeuralModel> = None;
         let mut best_matched_val_acc = -1.0;
         let mut best_matched_val_loss = f64::INFINITY;
 
         for (r_idx, &act) in acts.iter().enumerate() {
-            let r_steps = base_per + usize::from(r_idx < rem_steps);
+            let remaining_slots = acts.len() - r_idx;
+            let remaining_budget = evolved_steps.saturating_sub(matched_steps_used);
+            if remaining_budget == 0 {
+                break;
+            }
+            let r_steps = remaining_budget / remaining_slots
+                + usize::from(remaining_budget % remaining_slots > 0);
             let mut m_cand = NeuralModel::new_seed_for_family(
                 10 + r_idx,
                 ModelFamily::Mlp,
@@ -1086,7 +1429,7 @@ pub fn run_compute_matched_blind_suite(
                 HyperParams::default(),
                 &mut m_rng,
             );
-            train_model_with_algorithm(
+            let (_, ran_steps) = train_model_with_algorithm_counted(
                 &mut m_cand,
                 train,
                 r_steps,
@@ -1094,7 +1437,7 @@ pub fn run_compute_matched_blind_suite(
                 None,
                 task_seed ^ (0xBA5E_0100 + r_idx as u64),
             );
-            matched_steps_used = matched_steps_used.saturating_add(r_steps);
+            matched_steps_used = matched_steps_used.saturating_add(ran_steps);
             if let Ok((acc, loss)) = evaluate_model_unseen(&m_cand, inner_val) {
                 if best_matched_model.is_none()
                     || is_strict_val_better(acc, loss, best_matched_val_acc, best_matched_val_loss)
@@ -1104,6 +1447,51 @@ pub fn run_compute_matched_blind_suite(
                     best_matched_model = Some(m_cand);
                 }
             }
+        }
+        // Bounded top-up if any candidate exited early before consuming its share.
+        let mut topup_attempt = 0usize;
+        while matched_steps_used < evolved_steps && !train.is_empty() && topup_attempt < 4 {
+            let need = evolved_steps - matched_steps_used;
+            let mut safe_adam = baseline_adam.clone();
+            safe_adam.lr = 0.01;
+            let mut fb = NeuralModel::new_seed_for_family(
+                20 + topup_attempt,
+                ModelFamily::Mlp,
+                prob.spec.input_dim,
+                14,
+                prob.spec.num_classes,
+                prob.train_val_dataset.class_names.clone(),
+                prob.train_val_dataset.norm_mean.clone(),
+                prob.train_val_dataset.norm_std.clone(),
+                Activation::Tanh,
+                HyperParams {
+                    lr: 0.01,
+                    ..HyperParams::default()
+                },
+                &mut m_rng,
+            );
+            let (_, ran) = train_model_with_algorithm_counted(
+                &mut fb,
+                train,
+                need,
+                &safe_adam,
+                None,
+                task_seed ^ (0xBA5E_0900 + topup_attempt as u64),
+            );
+            if ran == 0 {
+                break;
+            }
+            matched_steps_used = matched_steps_used.saturating_add(ran);
+            if let Ok((acc, loss)) = evaluate_model_unseen(&fb, inner_val) {
+                if best_matched_model.is_none()
+                    || is_strict_val_better(acc, loss, best_matched_val_acc, best_matched_val_loss)
+                {
+                    best_matched_val_acc = acc;
+                    best_matched_val_loss = loss;
+                    best_matched_model = Some(fb);
+                }
+            }
+            topup_attempt += 1;
         }
 
         let matched_winner = best_matched_model
@@ -1542,5 +1930,71 @@ mod tests {
         let json = report.to_json();
         assert!(json.contains("\"stats_vs_compute_matched\""));
         assert!(json.contains("\"compute_matched_total_steps\""));
+    }
+
+    #[test]
+    fn paired_stats_filters_nan_and_inf_and_sanitizes_json_output() {
+        let stats = PairedStats::from_deltas(&[
+            f64::NAN,
+            0.10,
+            f64::INFINITY,
+            0.20,
+            f64::NEG_INFINITY,
+            0.30,
+        ]);
+        assert_eq!(stats.n, 3);
+        assert!((stats.mean_delta - 0.20).abs() < 1e-12);
+        assert!((stats.sample_std - 0.10).abs() < 1e-12);
+        assert!(stats.t_stat.is_finite());
+        assert!(stats.p_value_two_tailed.is_finite());
+        assert_eq!(stats.wins, 3);
+        assert_eq!(stats.ties, 0);
+        assert_eq!(stats.losses, 0);
+        let json = stats.to_json();
+        assert!(!json.contains("NaN") && !json.contains("inf"));
+
+        let all_bad = PairedStats::from_deltas(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+        assert_eq!(all_bad.n, 0);
+        assert_eq!(all_bad.mean_delta, 0.0);
+        assert_eq!(all_bad.p_value_two_tailed, 1.0);
+        let bad_json = all_bad.to_json();
+        assert!(!bad_json.contains("NaN") && !bad_json.contains("inf"));
+
+        // Manual struct with non-finite fields still serializes to strictly valid JSON.
+        let manual = PairedStats {
+            n: 2,
+            mean_delta: f64::NAN,
+            sample_std: f64::INFINITY,
+            t_stat: f64::NEG_INFINITY,
+            p_value_two_tailed: f64::NAN,
+            wins: 1,
+            ties: 0,
+            losses: 1,
+        };
+        let manual_json = manual.to_json();
+        assert!(!manual_json.contains("NaN") && !manual_json.contains("inf"));
+        assert!(manual_json.contains("\"p_value_two_tailed\":1.00000000"));
+    }
+
+    #[test]
+    fn counted_evolved_act_net_training_matches_native_and_handles_empty_samples() {
+        let prob = generate_graph_topology_problem(505);
+        let archive = ExprEngineArchive::new_seeded();
+        let act = archive.best_activation();
+        let rule = archive.best_update_rule();
+        let mut rng_a = Rng::new(505);
+        let mut rng_b = Rng::new(505);
+        let mut net_a = EvolvedActivationNet::new(16, 8, 6, 4, act.clone(), &mut rng_a);
+        let mut net_b = EvolvedActivationNet::new(16, 8, 6, 4, act, &mut rng_b);
+
+        let loss_native = net_a.train_with_expr_rule(&prob.train_val_dataset.train, 12, &rule);
+        let (loss_counted, ran_steps) =
+            train_evolved_act_net_counted(&mut net_b, &prob.train_val_dataset.train, 12, &rule);
+        assert_eq!(ran_steps, 12);
+        assert!((loss_native - loss_counted).abs() < 1e-12);
+        assert_eq!(net_a.flatten_params(), net_b.flatten_params());
+
+        let (_, empty_steps) = train_evolved_act_net_counted(&mut net_b, &[], 12, &rule);
+        assert_eq!(empty_steps, 0);
     }
 }

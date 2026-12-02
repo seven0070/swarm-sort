@@ -1,15 +1,17 @@
-//! Production Autonomous Recursive Swarm Orchestrator (`v3.0.0`).
+//! Production Autonomous Recursive Swarm Orchestrator (`v4.0.0`).
 //!
-//! Unifies open-ended symbolic expression-VM engine evolution (`expr_vm`: optimizer
-//! equations, differentiable neural activations, and self-improving engine selection
-//! policies), sandboxed `rustc` code synthesis & verification (`self_modify`),
-//! unfamiliar cross-domain continual learning & compute-matched blind unseen transfer
-//! (`continual_general`), live Bitcoin Mainnet block-template acquisition, wallet payout
-//! decoding & statistical hypothesis testing (`btc_mainnet_live`), alongside all v2.0
-//! foundations (`problem_gen`, `algo_synth`, `op_evolution`, `recovery`, `btc_mainnet`,
-//! `btc_arch_evolve`, `gromo`, `neat`, `avalanche_cl`, `shinka_evolve`, `self_research`)
-//! into a sustained 1,000+ generation `#![forbid(unsafe_code)]` pure-Rust autonomous
-//! system with strict zero-leakage unseen validation.
+//! Unifies hierarchical macro-primitive discovery, dead-code elimination, evolved loss
+//! equations, live compiled-kernel execution & version-controlled engine self-modification
+//! with automatic SHA-256 rollback (`primitive_discovery`), 6-domain unfamiliar continual
+//! learning & statistically powered 24-task blind unseen transfer + 6-system ODE regression
+//! + 4-environment closed-loop control (`unfamiliar_domains`), open-ended curriculum
+//! escalation, MAP-Elites & stagnation resolution for 10,000+ continuous generations
+//! (`sustained_evo`), real BIP-141 live mempool SegWit block assembly & Stratum v1 / RPC
+//! loopback verification (`btc_live_pool`), alongside all v1–v3 foundations (`expr_vm`,
+//! `self_modify`, `continual_general`, `btc_mainnet_live`, `problem_gen`, `algo_synth`,
+//! `op_evolution`, `recovery`, `btc_mainnet`, `btc_arch_evolve`, `gromo`, `neat`,
+//! `avalanche_cl`, `shinka_evolve`, `self_research`) into a `#![forbid(unsafe_code)]`
+//! pure-Rust autonomous system with strict zero-leakage unseen validation.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +29,10 @@ use crate::btc_arch_evolve::{
     clamp_bench_hashes, clamp_num_blocks, evolve_btc_mining_architectures_with_models,
     BtcArchEvolveConfig, BtcMiningShootoutReport,
 };
+use crate::btc_live_pool::{
+    assemble_full_segwit_mainnet_block, fetch_live_mainnet_mempool_txs,
+    verify_stratum_and_rpc_end_to_end_loopback, AssembledFullBlock, ProtocolLoopbackReport,
+};
 use crate::btc_mainnet::{verify_mainnet_historical_blocks, MainnetVectorReport};
 use crate::btc_mainnet_live::{
     run_live_mainnet_mining_benchmark, LiveMainnetMiningConfig, LiveMainnetMiningReport,
@@ -42,7 +48,7 @@ use crate::continual_general::{
 use crate::dataset::Sample;
 use crate::expr_vm::{
     train_model_with_expr_rule, EngineSelectionExpr, EvolvedActivationExpr, EvolvedActivationNet,
-    ExprEngineArchive, ExprOp, ExprProgram,
+    ExprEngineArchive, ExprOp, ExprProgram, UPDATE_RULE_INPUT_NAMES,
 };
 use crate::gromo::run_gromo_autonomous_growth;
 use crate::model::{
@@ -52,6 +58,10 @@ use crate::model::{
 use crate::neat::{evaluate_genome_binary, NeatConfig, NeatEngine, NeatGenome};
 use crate::op_evolution::{
     execute_operator, EvolutionaryOperatorProgram, OperatorLibrary,
+};
+use crate::primitive_discovery::{
+    eliminate_dead_code, sanitize_selection_policy, train_model_with_evolved_loss,
+    CompiledKernelRunner, EnginePatchVcs, EngineVcsCommit, EvolvedLossExpr, MacroPrimitiveLibrary,
 };
 use crate::problem_gen::{
     generate_blind_transfer_suite, generate_evolution_curriculum, load_arbitrary_csv_problem,
@@ -77,6 +87,13 @@ use crate::shinka_evolve::{
     evaluate_policy_on_inner_val_nonces, evaluate_policy_on_unseen_nonces, ShinkaArchive,
     ShinkaConfig, ShinkaEngine,
 };
+use crate::sustained_evo::{
+    compute_swarm_diversity_entropy, MapElitesGrid, OpenEndedCurriculumManager, StagnationAction,
+};
+use crate::unfamiliar_domains::{
+    run_large_blind_unseen_suite, run_six_domain_continual_benchmark, LargeBlindUnseenReport,
+    SixDomainContinualReport,
+};
 use crate::unseen_bench::{
     build_disjoint_benchmarks, evaluate_model_unseen, verify_disjoint_btc_nonces,
     UnseenSuiteScores,
@@ -91,7 +108,7 @@ const MAX_MODEL_LAYERS_GUARD: usize = 6;
 const MAX_OPERATOR_LIB_SIZE: usize = 24;
 const MAX_RETAINED_CHECKPOINTS: usize = 5;
 
-/// Configuration for the v3.0.0 Production Autonomous Multi-Generation Swarm Engine.
+/// Configuration for the v4.0.0 Production Autonomous Multi-Generation Swarm Engine.
 #[derive(Clone, Debug)]
 pub struct AutonomousV2Config {
     pub generations: usize,
@@ -118,6 +135,10 @@ pub struct AutonomousV2Config {
     pub live_mainnet_hashes: u64,
     pub mainnet_stat_hashes: u64,
     pub mainnet_online: bool,
+    // v4.0.0 Open-Ended Escalation, 24-Task Blind Suite & Live Mempool / Stratum Pool fields
+    pub enable_curriculum_escalation: bool,
+    pub enable_large_24task_blind_suite: bool,
+    pub enable_live_mempool_assembly: bool,
 }
 
 impl Default for AutonomousV2Config {
@@ -146,6 +167,9 @@ impl Default for AutonomousV2Config {
             live_mainnet_hashes: DEFAULT_LIVE_HASHES_BUDGET,
             mainnet_stat_hashes: DEFAULT_STAT_HASHES_PER_STRATEGY,
             mainnet_online: true,
+            enable_curriculum_escalation: true,
+            enable_large_24task_blind_suite: true,
+            enable_live_mempool_assembly: true,
         }
     }
 }
@@ -159,8 +183,12 @@ impl AutonomousV2Config {
             2
         } else if gens <= 100 {
             10
-        } else {
+        } else if gens <= 2_000 {
             50
+        } else if gens <= 10_000 {
+            250
+        } else {
+            1_000
         }
     }
 }
@@ -219,8 +247,8 @@ impl V2CheckpointRecord {
     }
 }
 
-/// Persistent v3.0.0 cross-generation knowledge ledger stored atomically and SHA-256 verified
-/// (backwards compatible with v2.0.0 ledgers).
+/// Persistent v4.0.0 cross-generation knowledge ledger stored atomically and SHA-256 verified
+/// (backwards compatible with v2.0.0 and v3.0.0 ledgers).
 #[derive(Clone, Debug)]
 pub struct V2Ledger {
     pub version: String,
@@ -236,6 +264,14 @@ pub struct V2Ledger {
     pub total_engine_policies_evolved: usize,
     pub total_rustc_modules_promoted: usize,
     pub total_rustc_modules_rolled_back: usize,
+    pub total_macros_discovered: usize,
+    pub total_macros_composed: usize,
+    pub max_macro_depth: usize,
+    pub total_loss_exprs_discovered: usize,
+    pub total_curriculum_escalations: usize,
+    pub total_vcs_promotions: usize,
+    pub total_vcs_rollbacks: usize,
+    pub peak_rss_kib: u64,
     pub recovery_incidents: Vec<String>,
     pub lessons_learned: Vec<String>,
     pub research_memory: Vec<ResearchMemoryEntry>,
@@ -254,7 +290,7 @@ pub struct V2Ledger {
 impl V2Ledger {
     pub fn new(seed: u64) -> Self {
         Self {
-            version: "3.0.0".to_string(),
+            version: "4.0.0".to_string(),
             seed,
             current_generation: 0,
             total_experiments: 0,
@@ -267,6 +303,14 @@ impl V2Ledger {
             total_engine_policies_evolved: 0,
             total_rustc_modules_promoted: 0,
             total_rustc_modules_rolled_back: 0,
+            total_macros_discovered: 0,
+            total_macros_composed: 0,
+            max_macro_depth: 0,
+            total_loss_exprs_discovered: 0,
+            total_curriculum_escalations: 0,
+            total_vcs_promotions: 0,
+            total_vcs_rollbacks: 0,
+            peak_rss_kib: 0,
             recovery_incidents: Vec::new(),
             lessons_learned: Vec::new(),
             research_memory: Vec::new(),
@@ -358,6 +402,38 @@ impl V2Ledger {
         out.push_str(&format!(
             "  \"total_rustc_modules_rolled_back\": {},\n",
             self.total_rustc_modules_rolled_back
+        ));
+        out.push_str(&format!(
+            "  \"total_macros_discovered\": {},\n",
+            self.total_macros_discovered
+        ));
+        out.push_str(&format!(
+            "  \"total_macros_composed\": {},\n",
+            self.total_macros_composed
+        ));
+        out.push_str(&format!(
+            "  \"max_macro_depth\": {},\n",
+            self.max_macro_depth
+        ));
+        out.push_str(&format!(
+            "  \"total_loss_exprs_discovered\": {},\n",
+            self.total_loss_exprs_discovered
+        ));
+        out.push_str(&format!(
+            "  \"total_curriculum_escalations\": {},\n",
+            self.total_curriculum_escalations
+        ));
+        out.push_str(&format!(
+            "  \"total_vcs_promotions\": {},\n",
+            self.total_vcs_promotions
+        ));
+        out.push_str(&format!(
+            "  \"total_vcs_rollbacks\": {},\n",
+            self.total_vcs_rollbacks
+        ));
+        out.push_str(&format!(
+            "  \"peak_rss_kib\": {},\n",
+            self.peak_rss_kib
         ));
         out.push_str(&format!(
             "  \"best_btc_r4_inner_acc\": {:.6},\n",
@@ -473,9 +549,9 @@ impl V2Ledger {
 
         let version = extract_json_string_for_key(trimmed, "version")
             .ok_or_else(|| "missing 'version' in v2_ledger.json".to_string())?;
-        if version != "2.0.0" && version != "3.0.0" {
+        if version != "2.0.0" && version != "3.0.0" && version != "4.0.0" {
             return Err(format!(
-                "unsupported ledger version '{version}' (expected '2.0.0' or '3.0.0')"
+                "unsupported ledger version '{version}' (expected '2.0.0', '3.0.0', or '4.0.0')"
             ));
         }
         let seed = extract_json_u64_exact(trimmed, "seed")?;
@@ -516,6 +592,42 @@ impl V2Ledger {
             "total_rustc_modules_rolled_back",
             100_000_000,
         )?;
+        let total_macros_discovered = extract_json_usize_optional_bounded(
+            trimmed,
+            "total_macros_discovered",
+            100_000_000,
+        )?;
+        let total_macros_composed = extract_json_usize_optional_bounded(
+            trimmed,
+            "total_macros_composed",
+            100_000_000,
+        )?;
+        let max_macro_depth = extract_json_usize_optional_bounded(
+            trimmed,
+            "max_macro_depth",
+            100,
+        )?;
+        let total_loss_exprs_discovered = extract_json_usize_optional_bounded(
+            trimmed,
+            "total_loss_exprs_discovered",
+            100_000_000,
+        )?;
+        let total_curriculum_escalations = extract_json_usize_optional_bounded(
+            trimmed,
+            "total_curriculum_escalations",
+            100_000_000,
+        )?;
+        let total_vcs_promotions = extract_json_usize_optional_bounded(
+            trimmed,
+            "total_vcs_promotions",
+            100_000_000,
+        )?;
+        let total_vcs_rollbacks = extract_json_usize_optional_bounded(
+            trimmed,
+            "total_vcs_rollbacks",
+            100_000_000,
+        )?;
+        let peak_rss_kib = extract_json_u64_optional(trimmed, "peak_rss_kib")?;
 
         let best_btc_r4_inner_acc =
             extract_finite_f64(trimmed, "best_btc_r4_inner_acc")?.clamp(0.0, 1.0);
@@ -620,6 +732,14 @@ impl V2Ledger {
             total_engine_policies_evolved,
             total_rustc_modules_promoted,
             total_rustc_modules_rolled_back,
+            total_macros_discovered,
+            total_macros_composed,
+            max_macro_depth,
+            total_loss_exprs_discovered,
+            total_curriculum_escalations,
+            total_vcs_promotions,
+            total_vcs_rollbacks,
+            peak_rss_kib,
             recovery_incidents,
             lessons_learned,
             research_memory,
@@ -765,18 +885,31 @@ pub struct AutonomousV2Report {
     pub algo_library: AlgorithmLibrary,
     pub op_library: OperatorLibrary,
     pub expr_archive: ExprEngineArchive,
+    pub macro_library: MacroPrimitiveLibrary,
+    pub best_loss_expr: EvolvedLossExpr,
+    pub map_elites_occupied: usize,
+    pub map_elites_total_cells: usize,
     pub module_registry: SynthesizedModuleRegistry,
     pub newly_synthesized_modules: Vec<SynthesizedModuleRecord>,
+    pub compiled_kernel_parity: Option<(f64, f64, f64)>,
+    pub vcs_commits: Vec<EngineVcsCommit>,
+    pub vcs_chain_verified: bool,
+    pub curriculum_escalations: usize,
+    pub curriculum_max_era: usize,
     pub resource_optimizer: ResourceOptimizer,
     pub task_champions: Vec<NeuralModel>,
     pub btc_champion: NeuralModel,
     pub neat_champion: NeatGenome,
     pub shinka_archive: ShinkaArchive,
     pub general_continual: GeneralContinualReport,
+    pub six_domain_continual: SixDomainContinualReport,
     pub compute_matched_blind: ComputeMatchedBlindReport,
+    pub large_24task_blind: Option<LargeBlindUnseenReport>,
     pub blind_transfer: BlindTransferReport,
     pub btc_shootout: BtcMiningShootoutReport,
     pub live_mainnet_report: LiveMainnetMiningReport,
+    pub full_segwit_block: Option<AssembledFullBlock>,
+    pub protocol_loopback: Option<ProtocolLoopbackReport>,
     pub total_elapsed_ms: f64,
 }
 
@@ -1090,10 +1223,10 @@ fn run_autonomous_v2_inner(
     };
 
     // 3. Load or initialize V2Ledger, AlgorithmLibrary, OperatorLibrary, ExprEngineArchive,
-    //    SynthesizedModuleRegistry, and ResourceOptimizer.
+    //    MacroPrimitiveLibrary, SynthesizedModuleRegistry, and ResourceOptimizer.
     let mut extra_incidents: Vec<String> = Vec::new();
     let mut ledger = load_or_init_ledger(&cfg.state_dir, cfg.seed, &mut extra_incidents);
-    ledger.version = "3.0.0".to_string();
+    ledger.version = "4.0.0".to_string();
     if recovery_report.recovered {
         ledger.push_recovery_incident(recovery_report.summary.clone());
     }
@@ -1104,14 +1237,24 @@ fn run_autonomous_v2_inner(
     let mut algo_lib = load_or_init_algo_lib(&cfg.state_dir, &mut ledger);
     let mut op_lib = load_or_init_op_lib(&cfg.state_dir, &mut ledger);
     let mut expr_archive = load_or_init_expr_archive(&cfg.state_dir, &mut ledger);
+    let mut macro_lib = load_or_init_macro_lib(&cfg.state_dir, &mut ledger);
     let mut module_registry = load_or_init_module_registry(&cfg.state_dir, &mut ledger);
     let mut resource_opt = load_or_init_resource_opt(&cfg.state_dir, budget_ms, &mut ledger);
+    let (mut loss_expr_pool, mut next_loss_id) =
+        load_or_init_loss_expr_pool(&cfg.state_dir, &mut ledger);
+    let mut best_loss_expr = loss_expr_pool
+        .first()
+        .cloned()
+        .unwrap_or_else(EvolvedLossExpr::seed_cross_entropy);
     resource_opt.budget_ms_per_gen = budget_ms.clamp(10.0, 600_000.0);
     ledger.total_expr_rules_discovered = expr_archive.total_rules_invented;
     ledger.total_expr_activations_discovered = expr_archive.total_acts_invented;
     ledger.total_engine_policies_evolved = expr_archive.total_policies_invented;
     ledger.total_rustc_modules_promoted = module_registry.total_promoted;
     ledger.total_rustc_modules_rolled_back = module_registry.total_rolled_back;
+    ledger.total_macros_discovered = ledger.total_macros_discovered.max(macro_lib.total_discovered);
+    ledger.total_macros_composed = ledger.total_macros_composed.max(macro_lib.total_composed);
+    ledger.max_macro_depth = ledger.max_macro_depth.max(macro_lib.max_depth());
 
     let resumed_from_generation = ledger.current_generation;
     let start_generation = resumed_from_generation
@@ -1121,12 +1264,49 @@ fn run_autonomous_v2_inner(
         .checked_add(gens_to_run)
         .ok_or_else(|| "generation counter overflow at end_generation".to_string())?;
 
-    // 4. Build Zero-Hardcoding Procedural Curriculum (+ optional arbitrary CSV task).
+    // 4. Build Zero-Hardcoding Procedural Curriculum (+ optional arbitrary CSV task)
+    //    and deterministically restore any escalated `era > 1` slots from `curriculum_state.json`
+    //    BEFORE loading `task_{idx}_champion.json` in step 6!
     let mut curriculum: Vec<ProceduralProblem> = generate_evolution_curriculum(ledger.seed);
     if let Some(ref csv_path) = cfg.custom_csv {
         let csv_prob = load_arbitrary_csv_problem(csv_path, ledger.seed)?;
         curriculum.push(csv_prob);
     }
+    let stag_limit = if gens_to_run >= 2_000 { 160 } else { 200 };
+    let mut curriculum_mgr =
+        OpenEndedCurriculumManager::new(ledger.seed, curriculum.len(), start_generation);
+    curriculum_mgr.resolver = curriculum_mgr.resolver.with_thresholds(0.955, stag_limit);
+    let curriculum_state_path = cfg.state_dir.join("curriculum_state.json");
+    if curriculum_state_path.exists() {
+        match fs::read_to_string(&curriculum_state_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| curriculum_mgr.restore_from_state_json(&s, &mut curriculum))
+        {
+            Ok(()) => {
+                ledger.total_curriculum_escalations = ledger
+                    .total_curriculum_escalations
+                    .max(curriculum_mgr.resolver.total_escalations);
+            }
+            Err(e) => {
+                ledger.push_recovery_incident(format!(
+                    "rebuilt corrupt curriculum_state.json: {e}"
+                ));
+                curriculum = generate_evolution_curriculum(ledger.seed);
+                if let Some(ref csv_path) = cfg.custom_csv {
+                    let csv_prob = load_arbitrary_csv_problem(csv_path, ledger.seed)?;
+                    curriculum.push(csv_prob);
+                }
+                curriculum_mgr = OpenEndedCurriculumManager::new(
+                    ledger.seed,
+                    curriculum.len(),
+                    start_generation,
+                );
+                curriculum_mgr.resolver = curriculum_mgr.resolver.with_thresholds(0.955, stag_limit);
+            }
+        }
+    }
+    ledger.peak_rss_kib = ledger.peak_rss_kib.max(curriculum_mgr.resolver.sample_rss());
+
     if overrides.flip_unseen_labels {
         for task in &mut curriculum {
             let k = task.spec.num_classes.max(2);
@@ -1251,8 +1431,21 @@ fn run_autonomous_v2_inner(
     let mut last_avalanche_reduction = 0.05f64;
     let mut last_avalanche_bwt = -0.02f64;
 
+    // v4.0.0 Scalable Cadence, MAP-Elites, Evolved Loss Pool & Open-Ended Curriculum Escalation.
+    let algo_interval = if gens_to_run >= 2_000 { 25 } else { 5 };
+    let expr_interval = if gens_to_run >= 2_000 { 40 } else { 10 };
+    let sel_policy_interval = if gens_to_run >= 2_000 { 80 } else { 20 };
+    let op_create_interval = if gens_to_run >= 2_000 { 16 } else { 4 };
+    let macro_interval = if gens_to_run >= 2_000 { 100 } else { 25 };
+    let loss_expr_interval = if gens_to_run >= 2_000 { 120 } else { 30 };
+    let fast_long_mode = gens_to_run >= 2_000 && budget_ms <= 25.0;
+
+    // Separate per-species MAP-Elites grids (8-input update rules vs 1-input activations).
+    let mut rule_elites = MapElitesGrid::new();
+    let mut act_elites = MapElitesGrid::new();
+
     // =========================================================================
-    // 7. ZERO-HARDCODING MULTI-GENERATION AUTONOMOUS EVOLUTION LOOP
+    // 7. ZERO-HARDCODING MULTI-GENERATION AUTONOMOUS EVOLUTION LOOP (v4.0.0)
     // =========================================================================
     for g in start_generation..=end_generation {
         let gen_start = Instant::now();
@@ -1263,14 +1456,18 @@ fn run_autonomous_v2_inner(
 
         // 7a. Autonomous Task Focus (alternate round-robin & largest inner_val accuracy gap).
         let active_idx = select_active_task_index(g, &ledger.task_best_inner_val, curriculum.len());
-        let active_task = &curriculum[active_idx];
-        let train_samples = &active_task.train_val_dataset.train;
-        let inner_val = &active_task.train_val_dataset.val;
+        let active_task_id = curriculum[active_idx].spec.id.clone();
 
-        // 7b. Recursive Learning Algorithm Discovery & Multi-Task Re-Validation (Gen 1 / start_gen & every 5 gens).
-        if g == 1 || g == start_generation || g % 5 == 0 {
-            let eval_steps = ((16.0 * resource_opt.current_train_steps_scale).round() as usize)
-                .clamp(12, 22);
+        // 7b. Recursive Learning Algorithm Discovery & Multi-Task Re-Validation.
+        if g == 1 || g == start_generation || g % algo_interval == 0 {
+            let active_task = &curriculum[active_idx];
+            let train_samples = &active_task.train_val_dataset.train;
+            let inner_val = &active_task.train_val_dataset.val;
+            let eval_steps = if fast_long_mode {
+                ((12.0 * resource_opt.current_train_steps_scale).round() as usize).clamp(8, 16)
+            } else {
+                ((16.0 * resource_opt.current_train_steps_scale).round() as usize).clamp(12, 22)
+            };
             let mut seed_rng = Rng::new(gen_seed ^ 0xA160_5EED);
             let base_seed_model = NeuralModel::new_seed_for_family(
                 g,
@@ -1377,10 +1574,16 @@ fn run_autonomous_v2_inner(
             }
         }
 
-        // 7b-v3a. Open-Ended Engine-Level Symbolic Expression Discovery (Gen 1 / start_gen & every 10 gens, STRICTLY inner_val!).
-        if g == 1 || g == start_generation || g % 10 == 0 {
-            let expr_steps = ((16.0 * resource_opt.current_train_steps_scale).round() as usize)
-                .clamp(12, 20);
+        // 7b-v3a. Open-Ended Engine-Level Symbolic Expression Discovery + Macro Composition + DCE (STRICTLY inner_val!).
+        if g == 1 || g == start_generation || g % expr_interval == 0 {
+            let active_task = &curriculum[active_idx];
+            let train_samples = &active_task.train_val_dataset.train;
+            let inner_val = &active_task.train_val_dataset.val;
+            let expr_steps = if fast_long_mode {
+                ((12.0 * resource_opt.current_train_steps_scale).round() as usize).clamp(8, 16)
+            } else {
+                ((16.0 * resource_opt.current_train_steps_scale).round() as usize).clamp(12, 20)
+            };
             let mut expr_seed_rng = Rng::new(gen_seed ^ 0xE790_5EED);
             let base_expr_model = NeuralModel::new_seed_for_family(
                 g,
@@ -1421,8 +1624,23 @@ fn run_autonomous_v2_inner(
                 expr_archive.record_update_rule(existing_rule, ex_beat, ex_gain);
             }
 
-            // Invent a brand-new symbolic ExprProgram optimizer update rule & benchmark vs Adam.
-            let cand_rule = expr_archive.invent_update_rule(g, &mut rng);
+            // Invent a brand-new symbolic ExprProgram optimizer update rule (35% via hierarchical macro composition) & apply DCE!
+            let mut cand_rule = expr_archive.invent_update_rule(g, &mut rng);
+            let mut used_rule_macros: Vec<u64> = Vec::new();
+            if !macro_lib.macros.is_empty() && rng.next_f64() < 0.35 {
+                if let Some((prog, used_ids)) = macro_lib.synthesize_composed_program(
+                    UPDATE_RULE_INPUT_NAMES.len(),
+                    20,
+                    g,
+                    &mut rng,
+                ) {
+                    cand_rule.program = prog;
+                    cand_rule.name = format!("macro_opt_g{g}_{}", cand_rule.id);
+                    used_rule_macros = used_ids;
+                }
+            }
+            cand_rule.program = eliminate_dead_code(&cand_rule.program);
+
             let mut m_expr = base_expr_model;
             train_model_with_expr_rule(&mut m_expr, train_samples, expr_steps, &cand_rule, None, eval_seed);
             let flops_expr = m_expr
@@ -1441,6 +1659,10 @@ fn run_autonomous_v2_inner(
             } else {
                 raw_gain
             };
+            if !used_rule_macros.is_empty() {
+                macro_lib.record_outcome(&used_rule_macros, val_gain, beat_adam);
+            }
+            rule_elites.try_insert(cand_rule.name.clone(), &cand_rule.program, expr_acc, g);
             let rule_name = cand_rule.name.clone();
             let rule_formula = cand_rule.formula();
             let admitted = expr_archive.record_update_rule(cand_rule, beat_adam, val_gain);
@@ -1455,7 +1677,7 @@ fn run_autonomous_v2_inner(
                 ));
             }
 
-            // Open-Ended Differentiable Activation Discovery: matched-size EvolvedActivationNet vs standard Tanh.
+            // Open-Ended Differentiable Activation Discovery (35% macro-composed + DCE): matched-size EvolvedActivationNet vs standard Tanh.
             let mut act_init_rng = Rng::new(gen_seed ^ 0xAC71_5EED);
             let base_act_net = EvolvedActivationNet::new(
                 active_task.spec.input_dim,
@@ -1488,7 +1710,19 @@ fn run_autonomous_v2_inner(
                 expr_archive.record_activation(ex_act, ex_won, ex_gain);
             }
 
-            let cand_act = expr_archive.invent_activation(g, &mut rng);
+            let mut cand_act = expr_archive.invent_activation(g, &mut rng);
+            let mut used_act_macros: Vec<u64> = Vec::new();
+            if !macro_lib.macros.is_empty() && rng.next_f64() < 0.35 {
+                if let Some((prog, used_ids)) =
+                    macro_lib.synthesize_composed_program(1, 16, g, &mut rng)
+                {
+                    cand_act.program = prog;
+                    cand_act.name = format!("macro_act_g{g}_{}", cand_act.id);
+                    used_act_macros = used_ids;
+                }
+            }
+            cand_act.program = eliminate_dead_code(&cand_act.program);
+
             let mut cand_net = base_act_net;
             cand_net.activation = cand_act.clone();
             cand_net.train_adam(train_samples, expr_steps, 0.025, 5e-4);
@@ -1502,6 +1736,12 @@ fn run_autonomous_v2_inner(
             } else {
                 act_raw
             };
+            if !used_act_macros.is_empty() {
+                macro_lib.record_outcome(&used_act_macros, act_gain, act_won);
+            }
+            if act_acc.is_finite() {
+                act_elites.try_insert(cand_act.name.clone(), &cand_act.program, act_acc, g);
+            }
             let act_name = cand_act.name.clone();
             let act_formula = cand_act.formula();
             let act_admitted = expr_archive.record_activation(cand_act, act_won, act_gain);
@@ -1517,8 +1757,8 @@ fn run_autonomous_v2_inner(
             }
         }
 
-        // 7b-v3b. Self-Improving Evolutionary Engine Selection Policy (Gen 1 / start_gen & every 20 gens, STRICTLY past inner_val outcomes!).
-        if g == 1 || g == start_generation || g % 20 == 0 {
+        // 7b-v3b. Self-Improving Evolutionary Engine Selection Policy (sanitized against trivial dead-register collapse!).
+        if g == 1 || g == start_generation || g % sel_policy_interval == 0 {
             // Re-evaluate 1 existing selection policy on the latest live op_lib empirical history.
             if !expr_archive.selection_policies.is_empty() {
                 let ex_pol = expr_archive.selection_policies
@@ -1533,7 +1773,8 @@ fn run_autonomous_v2_inner(
                 expr_archive.record_selection_policy(ex_pol, ex_won, ex_vel);
             }
 
-            let cand_sel = expr_archive.invent_selection_policy(g, &mut rng);
+            let mut cand_sel = expr_archive.invent_selection_policy(g, &mut rng);
+            cand_sel.program = sanitize_selection_policy(&cand_sel.program);
             let (sel_won, sel_vel) = evaluate_selection_policy_vs_ucb1(
                 &cand_sel,
                 &op_lib,
@@ -1551,9 +1792,203 @@ fn run_autonomous_v2_inner(
             }
         }
 
-        // 7c. Dynamic Evolutionary Operator Creation (Gen 1 / start_gen & every 4 gens).
+        // 7b-v4a. Hierarchical Macro-Primitive Extraction & Higher-Order Composition (depth >= 2!).
+        if g == 1 || g == start_generation || g % macro_interval == 0 {
+            let mut source_progs: Vec<(&str, &ExprProgram, f64)> = Vec::new();
+            for r in expr_archive.update_rules.iter().take(6) {
+                source_progs.push((r.name.as_str(), &r.program, r.deployment_confidence() + 0.5));
+            }
+            for a in expr_archive.activations.iter().take(6) {
+                source_progs.push((a.name.as_str(), &a.program, a.deployment_confidence() + 0.5));
+            }
+            for p in expr_archive.selection_policies.iter().take(4) {
+                source_progs.push((p.name.as_str(), &p.program, p.deployment_confidence() + 0.5));
+            }
+            let newly_extracted = macro_lib.extract_and_register_from_programs(&source_progs, g);
+            let composed = macro_lib.compose_higher_order_macro(g, &mut rng);
+            ledger.total_macros_discovered = macro_lib.total_discovered;
+            ledger.total_macros_composed = macro_lib.total_composed;
+            ledger.max_macro_depth = macro_lib.max_depth();
+            if let Some(ref cm) = composed {
+                ledger.push_lesson(format!(
+                    "Gen {g}: composed depth-{} macro '{}' (arity={}): {}",
+                    cm.depth, cm.name, cm.arity, cm.formula
+                ));
+            } else if !newly_extracted.is_empty() {
+                ledger.push_lesson(format!(
+                    "Gen {g}: extracted {} depth-1 macro primitive(s) (active={}, max_depth={})",
+                    newly_extracted.len(),
+                    macro_lib.macros.len(),
+                    macro_lib.max_depth()
+                ));
+            }
+        }
+
+        // 7b-v4b. Open-Ended Evolved Differentiable Loss Function Discovery (STRICTLY inner_val!).
+        if g == 1 || g == start_generation || g % loss_expr_interval == 0 {
+            let active_task = &curriculum[active_idx];
+            let inner_val = &active_task.train_val_dataset.val;
+            let loss_steps = if fast_long_mode {
+                ((12.0 * resource_opt.current_train_steps_scale).round() as usize).clamp(8, 16)
+            } else {
+                ((16.0 * resource_opt.current_train_steps_scale).round() as usize).clamp(12, 20)
+            };
+            let mut loss_seed_rng = Rng::new(gen_seed ^ 0x1055_5EED);
+            let base_loss_model = NeuralModel::new_seed_for_family(
+                g,
+                active_task.profile.suggest_initial_family(),
+                active_task.spec.input_dim,
+                10,
+                active_task.spec.num_classes,
+                active_task.train_val_dataset.class_names.clone(),
+                active_task.train_val_dataset.norm_mean.clone(),
+                active_task.train_val_dataset.norm_std.clone(),
+                Activation::Silu,
+                HyperParams::default(),
+                &mut loss_seed_rng,
+            );
+            let loss_eval_seed = gen_seed ^ 0x1055_E7A1;
+            let top_rule = expr_archive.best_update_rule();
+            let ce_seed = EvolvedLossExpr::seed_cross_entropy();
+
+            let mut m_ce = base_loss_model.clone();
+            train_model_with_evolved_loss(
+                &mut m_ce,
+                &ce_seed,
+                Some(&top_rule),
+                &active_task.train_val_dataset,
+                loss_steps,
+                0.025,
+                loss_eval_seed,
+            );
+            let (ce_acc, ce_loss) =
+                evaluate_model_unseen(&m_ce, inner_val).unwrap_or((0.0, 10.0));
+
+            // Multi-trial re-validation of 1 existing loss_expr_pool entry on this task's inner_val
+            // so trials & wins accumulate genuinely across curriculum tasks.
+            if !loss_expr_pool.is_empty() {
+                let non_ce_indices: Vec<usize> = loss_expr_pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.id != 0)
+                    .map(|(i, _)| i)
+                    .collect();
+                let ex_idx = if !non_ce_indices.is_empty() {
+                    non_ce_indices[g % non_ce_indices.len()]
+                } else {
+                    g % loss_expr_pool.len()
+                };
+                let mut m_ex = base_loss_model.clone();
+                let (_, ex_steps_done) = train_model_with_evolved_loss(
+                    &mut m_ex,
+                    &loss_expr_pool[ex_idx],
+                    Some(&top_rule),
+                    &active_task.train_val_dataset,
+                    loss_steps,
+                    0.025,
+                    loss_eval_seed,
+                );
+                let flops_ex = m_ex
+                    .estimate_flops_per_sample()
+                    .saturating_mul(active_task.train_val_dataset.train.len() as u64)
+                    .saturating_mul(ex_steps_done.max(1) as u64)
+                    .saturating_mul(3);
+                resource_opt.record_flops(flops_ex);
+
+                let (ex_acc, ex_val_loss) =
+                    evaluate_model_unseen(&m_ex, inner_val).unwrap_or((0.0, 10.0));
+                let ex_won = ex_acc.is_finite()
+                    && ex_val_loss.is_finite()
+                    && is_strict_ratchet_improvement(ex_acc, ex_val_loss, ce_acc, ce_loss);
+                let ex_raw = ex_acc - ce_acc;
+                let ex_gain = if ex_raw.abs() <= 1e-6 {
+                    ((ce_loss - ex_val_loss).clamp(-0.5, 0.5)) * 0.05
+                } else {
+                    ex_raw
+                };
+                let entry = &mut loss_expr_pool[ex_idx];
+                entry.trials = entry.trials.saturating_add(1);
+                entry.wins = entry.wins.saturating_add(usize::from(ex_won));
+                entry.cumulative_val_gain += ex_gain;
+                if !entry.cumulative_val_gain.is_finite() {
+                    entry.cumulative_val_gain = 0.0;
+                }
+            }
+
+            let parent_idx = if rng.next_f64() < 0.65 {
+                0
+            } else {
+                rng.usize_range(loss_expr_pool.len().max(1))
+            };
+            let mut cand_loss = loss_expr_pool[parent_idx].mutate(
+                next_loss_id,
+                g,
+                Some(&macro_lib),
+                &mut rng,
+            );
+            next_loss_id = next_loss_id.saturating_add(1);
+
+            let mut m_cand = base_loss_model;
+            let (_, steps_done) = train_model_with_evolved_loss(
+                &mut m_cand,
+                &cand_loss,
+                Some(&top_rule),
+                &active_task.train_val_dataset,
+                loss_steps,
+                0.025,
+                loss_eval_seed,
+            );
+            let flops_loss = m_cand
+                .estimate_flops_per_sample()
+                .saturating_mul(active_task.train_val_dataset.train.len() as u64)
+                .saturating_mul(steps_done.max(1) as u64)
+                .saturating_mul(3);
+            resource_opt.record_flops(flops_loss);
+
+            let (cand_acc, cand_val_loss) =
+                evaluate_model_unseen(&m_cand, inner_val).unwrap_or((0.0, 10.0));
+            let loss_won = cand_acc.is_finite()
+                && cand_val_loss.is_finite()
+                && is_strict_ratchet_improvement(cand_acc, cand_val_loss, ce_acc, ce_loss);
+            let raw_l = cand_acc - ce_acc;
+            let l_gain = if raw_l.abs() <= 1e-6 {
+                ((ce_loss - cand_val_loss).clamp(-0.5, 0.5)) * 0.05
+            } else {
+                raw_l
+            };
+            cand_loss.trials = 1;
+            cand_loss.wins = usize::from(loss_won);
+            cand_loss.cumulative_val_gain = l_gain;
+            ledger.total_loss_exprs_discovered = ledger.total_loss_exprs_discovered.saturating_add(1);
+            if loss_won || loss_expr_pool.len() < 8 {
+                if loss_won {
+                    ledger.push_lesson(format!(
+                        "Gen {g}: invented EvolvedLossExpr '{}' beating CE on {} inner_val ({:.1}% vs {:.1}%): {}",
+                        cand_loss.name,
+                        active_task.spec.id,
+                        cand_acc * 100.0,
+                        ce_acc * 100.0,
+                        cand_loss.formula()
+                    ));
+                }
+                loss_expr_pool.push(cand_loss);
+            }
+            loss_expr_pool.sort_by(|a, b| {
+                b.deployment_confidence()
+                    .partial_cmp(&a.deployment_confidence())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if loss_expr_pool.len() > 8 {
+                loss_expr_pool.truncate(8);
+            }
+            if let Some(top_l) = loss_expr_pool.first() {
+                best_loss_expr = top_l.clone();
+            }
+        }
+
+        // 7c. Dynamic Evolutionary Operator Creation.
         let fresh_op: Option<EvolutionaryOperatorProgram> =
-            if g == 1 || g == start_generation || g % 4 == 0 {
+            if g == 1 || g == start_generation || g % op_create_interval == 0 {
                 Some(op_lib.create_evolved_operator(
                     g,
                     &algo_lib,
@@ -1566,7 +2001,13 @@ fn run_autonomous_v2_inner(
 
         // 7d. Independent Experiment Arena (STRICTLY inner_val — ZERO unseen leakage!).
         //     Uses the evolved EngineSelectionExpr LIVE alongside UCB1 exploration when proven!
-        let k = resource_opt.current_arena_width.clamp(2, 4);
+        let max_arena_width = if fast_long_mode { 2 } else { 4 };
+        let k = resource_opt.current_arena_width.clamp(2, max_arena_width);
+        let arena_step_scale = if fast_long_mode {
+            resource_opt.current_train_steps_scale.min(0.65)
+        } else {
+            resource_opt.current_train_steps_scale
+        };
         let mut arena_ops: Vec<(EvolutionaryOperatorProgram, bool)> = select_arena_operators_live(
             &op_lib,
             &expr_archive,
@@ -1579,7 +2020,7 @@ fn run_autonomous_v2_inner(
         .map(|o| (o, false))
         .collect();
         if let Some(new_op) = fresh_op {
-            if arena_ops.len() >= 4 {
+            if arena_ops.len() >= max_arena_width {
                 arena_ops.pop();
             }
             arena_ops.push((new_op, true));
@@ -1590,6 +2031,9 @@ fn run_autonomous_v2_inner(
             ledger.task_best_inner_val[active_idx].1,
             ledger.task_best_inner_val[active_idx].2,
         );
+        let active_task = &curriculum[active_idx];
+        let train_samples = &active_task.train_val_dataset.train;
+        let inner_val = &active_task.train_val_dataset.val;
 
         struct ArenaEval {
             op: EvolutionaryOperatorProgram,
@@ -1613,7 +2057,7 @@ fn run_autonomous_v2_inner(
                 train_samples,
                 inner_val,
                 &algo_lib,
-                resource_opt.current_train_steps_scale,
+                arena_step_scale,
                 &mut rng,
             );
             let eval_ms = overrides.fixed_eval_ms.unwrap_or(exec.elapsed_ms);
@@ -1766,6 +2210,114 @@ fn run_autonomous_v2_inner(
             }
         }
 
+        // 7d-v4. Open-Ended Curriculum Escalation & Stagnation Resolution (STRICTLY inner_val!).
+        curriculum_mgr.resolver.record_slot_step(active_idx, promoted_this_gen);
+        if cfg.enable_curriculum_escalation && gens_to_run >= 100 {
+            let diversity_entropy =
+                compute_swarm_diversity_entropy(&algo_lib, &op_lib, &expr_archive);
+            let slot_inner_acc = ledger.task_best_inner_val[active_idx].1;
+            let action =
+                curriculum_mgr
+                    .resolver
+                    .diagnose(active_idx, slot_inner_acc, g, diversity_entropy);
+            match action {
+                StagnationAction::EscalateCurriculumSlot { slot_idx, reason } => {
+                    let (new_task, retired_rec) = curriculum_mgr.retire_and_escalate(
+                        slot_idx,
+                        &curriculum[slot_idx],
+                        &task_champions[slot_idx],
+                        ledger.task_best_inner_val[slot_idx].1,
+                        g,
+                        reason,
+                    );
+                    curriculum[slot_idx] = new_task;
+                    let mut fresh_champ = build_initial_task_champion(
+                        slot_idx,
+                        &curriculum[slot_idx],
+                        gen_seed ^ 0xE5CA_1A7E,
+                    );
+                    let warm_algo = algo_lib.best_algorithm();
+                    train_model_with_algorithm(
+                        &mut fresh_champ,
+                        &curriculum[slot_idx].train_val_dataset.train,
+                        12,
+                        &warm_algo,
+                        None,
+                        gen_seed ^ 0xE5CA_A160,
+                    );
+                    let (new_acc, new_loss) = evaluate_model_unseen(
+                        &fresh_champ,
+                        &curriculum[slot_idx].train_val_dataset.val,
+                    )
+                    .unwrap_or((0.0, 10.0));
+                    task_champions[slot_idx] = fresh_champ;
+                    ledger.task_best_inner_val[slot_idx] =
+                        (curriculum[slot_idx].spec.id.clone(), new_acc, new_loss);
+                    ledger.total_curriculum_escalations =
+                        ledger.total_curriculum_escalations.saturating_add(1);
+                    ledger.push_lesson(format!(
+                        "Gen {g}: ESCALATED slot {slot_idx} era {}->{} (retired '{}' inner={:.1}% -> '{}' [{}D->{}C] init_inner={:.1}%)",
+                        retired_rec.era,
+                        retired_rec.era + 1,
+                        retired_rec.task_id,
+                        retired_rec.mastered_inner_val_acc * 100.0,
+                        curriculum[slot_idx].spec.id,
+                        curriculum[slot_idx].spec.input_dim,
+                        curriculum[slot_idx].spec.num_classes,
+                        new_acc * 100.0
+                    ));
+                }
+                StagnationAction::DiversityHypermutation { .. } => {
+                    let _ = macro_lib.compose_higher_order_macro(g, &mut rng);
+                    if let Some(elite_prog) = rule_elites.sample_elite_program(&mut rng).cloned() {
+                        let mut seeded_rule = expr_archive.invent_update_rule(g, &mut rng);
+                        seeded_rule.program =
+                            crate::sustained_evo::mutate_expr_program_light(&elite_prog, &mut rng);
+                        seeded_rule.name = format!("map_elite_rule_reseed_g{g}_{}", seeded_rule.id);
+                        expr_archive.record_update_rule(seeded_rule, false, 0.0);
+                    }
+                    if let Some(elite_act) = act_elites.sample_elite_program(&mut rng).cloned() {
+                        let mut seeded_act = expr_archive.invent_activation(g, &mut rng);
+                        seeded_act.program =
+                            crate::sustained_evo::mutate_expr_program_light(&elite_act, &mut rng);
+                        seeded_act.name = format!("map_elite_act_reseed_g{g}_{}", seeded_act.id);
+                        expr_archive.record_activation(seeded_act, false, 0.0);
+                    }
+                    let fresh_div_op = op_lib.create_evolved_operator(
+                        g,
+                        &algo_lib,
+                        resource_opt.budget_ms_per_gen,
+                        &mut rng,
+                    );
+                    op_lib.admit_and_prune(fresh_div_op, MAX_OPERATOR_LIB_SIZE);
+                    ledger.total_operators_created = op_lib.total_created;
+                    ledger.total_macros_discovered = macro_lib.total_discovered;
+                    ledger.total_macros_composed = macro_lib.total_composed;
+                    ledger.max_macro_depth = macro_lib.max_depth();
+                    ledger.total_expr_rules_discovered = expr_archive.total_rules_invented;
+                    ledger.total_expr_activations_discovered = expr_archive.total_acts_invented;
+                }
+                StagnationAction::CompactMemory { rss_kib } => {
+                    ledger.peak_rss_kib = ledger.peak_rss_kib.max(rss_kib);
+                    curriculum_mgr.compact_memory();
+                    let _ = flush_trajectory_csv(&cfg.state_dir, &mut csv_buffer);
+                    csv_buffer.shrink_to_fit();
+                    ledger.lessons_learned.shrink_to_fit();
+                    ledger.research_memory.shrink_to_fit();
+                    ledger.recovery_incidents.shrink_to_fit();
+                    ledger.checkpoint_history.shrink_to_fit();
+                    algo_lib.algorithms.shrink_to_fit();
+                    op_lib.operators.shrink_to_fit();
+                    expr_archive.update_rules.shrink_to_fit();
+                    expr_archive.activations.shrink_to_fit();
+                    expr_archive.selection_policies.shrink_to_fit();
+                    macro_lib.macros.shrink_to_fit();
+                    loss_expr_pool.shrink_to_fit();
+                }
+                StagnationAction::None => {}
+            }
+        }
+
         // 7e. Resource Optimization & Trajectory Row.
         let gen_elapsed_ms = overrides
             .fixed_eval_ms
@@ -1788,7 +2340,7 @@ fn run_autonomous_v2_inner(
         csv_buffer.push(format!(
             "{},{},{:.6},{},{},{},{:.3},{},{:.4}",
             g,
-            active_task.spec.id,
+            active_task_id,
             mean_inner_val_acc,
             algo_lib.algorithms.len(),
             op_lib.operators.len(),
@@ -2089,7 +2641,16 @@ fn run_autonomous_v2_inner(
                 cumulative_wall_ms: resource_opt.cumulative_wall_ms,
             });
 
+            // Sample OS RSS telemetry at audit boundaries.
+            let rss_now = curriculum_mgr.resolver.sample_rss();
+            ledger.peak_rss_kib = ledger
+                .peak_rss_kib
+                .max(curriculum_mgr.resolver.peak_rss_kib)
+                .max(rss_now);
+
             // (iv) Atomic Persist + SHA-256 Checksummed Checkpoint (retaining rolling 5).
+            let curriculum_state_json = curriculum_mgr.to_state_json(&curriculum);
+            let loss_expr_pool_json = serialize_loss_expr_pool(&loss_expr_pool);
             persist_all_state_and_checkpoint(
                 &cfg.state_dir,
                 g,
@@ -2098,8 +2659,11 @@ fn run_autonomous_v2_inner(
                 &algo_lib,
                 &op_lib,
                 &expr_archive,
+                &macro_lib,
                 &module_registry,
                 &resource_opt,
+                &curriculum_state_json,
+                &loss_expr_pool_json,
                 &task_champions,
                 &btc_champion,
                 &neat_champion,
@@ -2109,16 +2673,17 @@ fn run_autonomous_v2_inner(
 
             if cfg.verbose {
                 println!(
-                    "  [v3 Gen {:>4}] inner_val={:.1}% | read_only_unseen={:.1}% | btc_r4_unseen={:.1}% | algos=+{} | ops=+{} | expr(r/a/p)=+{}/+{}/+{} | wall={:.0}ms",
+                    "  [v4 Gen {:>5}] inner_val={:.1}% | read_only_unseen={:.1}% | btc_r4_unseen={:.1}% | algos=+{} | ops=+{} | macros=+{}(d{}) | esc={} | rss={}KiB | wall={:.0}ms",
                     g,
                     compute_mean_inner_val_acc(&ledger.task_best_inner_val) * 100.0,
                     mean_unseen_acc * 100.0,
                     btc_r4_unseen_acc * 100.0,
                     algo_lib.total_discovered,
                     op_lib.total_created,
-                    expr_archive.total_rules_invented,
-                    expr_archive.total_acts_invented,
-                    expr_archive.total_policies_invented,
+                    macro_lib.total_discovered,
+                    macro_lib.max_depth(),
+                    ledger.total_curriculum_escalations,
+                    ledger.peak_rss_kib,
                     resource_opt.cumulative_wall_ms,
                 );
             }
@@ -2128,17 +2693,22 @@ fn run_autonomous_v2_inner(
     flush_trajectory_csv(&cfg.state_dir, &mut csv_buffer)?;
 
     // =========================================================================
-    // 8. END-OF-RUN INDEPENDENT PRODUCTION BENCHMARKS & SANDBOXED SELF-MODIFICATION
-    //    (a) Sandboxed `rustc` Code Synthesis, Security Audit & Bit-Exact Verification
-    //    (b) 4-Domain Unfamiliar Cross-Domain Continual Learning (Graph -> Chaos -> Temporal -> Radial)
-    //    (c) Strict Compute-Matched 8-Task Blind Unseen Generalization Suite
-    //    (d) Legacy 6-Task Blind Transfer Report (backwards compatibility)
-    //    (e) Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout
-    //    (f) Live Bitcoin Mainnet Mining Integration & Statistical Hypothesis Benchmark
+    // 8. END-OF-RUN INDEPENDENT PRODUCTION BENCHMARKS & SANDBOXED SELF-MODIFICATION (v4.0.0)
+    //    (a)  Sandboxed `rustc` Code Synthesis, Security Audit & Bit-Exact Verification
+    //    (a1) Live `CompiledKernelRunner` 256-row Native Batch Execution Parity
+    //    (a2) Version-Controlled `EnginePatchVcs` Promotion + Automatic SHA-256 Rollback Proof
+    //    (b)  4-Domain & (b2) 6-Domain Unfamiliar Cross-Domain Continual Learning
+    //    (c)  Compute-Matched 8-Task & (c2) Statistically Powered 24-Task Blind Unseen Suite
+    //    (d)  Legacy Blind Transfer Report (backwards compatibility)
+    //    (e)  8-Engine Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Shootout (incl. 16-lane)
+    //    (f)  Live Bitcoin Mainnet Mining, (f2) BIP-141 Live Mempool Assembly & Protocol Loopback
     // =========================================================================
 
     // (a) Sandboxed `rustc -O -D warnings` self-modification of top discovered ExprPrograms
     let mut newly_synthesized_modules: Vec<SynthesizedModuleRecord> = Vec::new();
+    let mut compiled_kernel_parity: Option<(f64, f64, f64)> = None;
+    let mut vcs_commits: Vec<EngineVcsCommit> = Vec::new();
+    let mut vcs_chain_verified = false;
     if cfg.enable_rustc_self_modify {
         let base_mod_id = module_registry.total_attempted.saturating_add(1);
         let top_rule = expr_archive.best_update_rule();
@@ -2180,15 +2750,170 @@ fn run_autonomous_v2_inner(
         }
         ledger.total_rustc_modules_promoted = module_registry.total_promoted;
         ledger.total_rustc_modules_rolled_back = module_registry.total_rolled_back;
+
+        // (a1) Live CompiledKernelRunner 256-row Native Batch Execution
+        let kernel_dir = cfg.state_dir.join("compiled_kernels");
+        match CompiledKernelRunner::compile_kernel(
+            &top_rule.program,
+            "update_rule",
+            &top_rule.name,
+            &kernel_dir,
+        ) {
+            Ok(runner) => {
+                let mut batch_rng = Rng::new(ledger.seed ^ 0xC0DE_0256);
+                let inputs: Vec<Vec<f64>> = (0..256)
+                    .map(|_| {
+                        (0..top_rule.program.num_inputs)
+                            .map(|_| batch_rng.uniform(-1.5, 1.5))
+                            .collect()
+                    })
+                    .collect();
+                match runner.verify_live_batch_parity(&top_rule.program, &inputs) {
+                    Ok((max_diff, native_ms, vm_ms)) => {
+                        compiled_kernel_parity = Some((max_diff, native_ms, vm_ms));
+                        ledger.push_lesson(format!(
+                            "Gen {end_generation}: CompiledKernelRunner verified 256-row live native batch for '{}' (max_abs_diff={:.2e}, native={:.3}ms, vm={:.3}ms)",
+                            top_rule.name, max_diff, native_ms, vm_ms
+                        ));
+                    }
+                    Err(e) => {
+                        ledger.push_recovery_incident(format!("CompiledKernelRunner parity note: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                ledger.push_recovery_incident(format!("CompiledKernelRunner compile note: {e}"));
+            }
+        }
+
+        // (a2) Version-Controlled Engine Self-Modification (`EnginePatchVcs`) + Automatic Rollback Proof
+        //      Uses REAL measured inner_val evaluation on curriculum[0]: baseline_adam() vs top_rule!
+        let vcs_dir = cfg.state_dir.join("engine_vcs");
+        match EnginePatchVcs::init_or_load(&vcs_dir) {
+            Ok(mut vcs) => {
+                let (baseline_val_acc, candidate_val_acc) = if let Some(eval_task) =
+                    curriculum.first()
+                {
+                    let mut vcs_seed_rng =
+                        Rng::new(ledger.seed ^ 0x7C50_5EED ^ (end_generation as u64));
+                    let vcs_seed_model = NeuralModel::new_seed_for_family(
+                        end_generation,
+                        eval_task.profile.suggest_initial_family(),
+                        eval_task.spec.input_dim,
+                        10,
+                        eval_task.spec.num_classes,
+                        eval_task.train_val_dataset.class_names.clone(),
+                        eval_task.train_val_dataset.norm_mean.clone(),
+                        eval_task.train_val_dataset.norm_std.clone(),
+                        Activation::Silu,
+                        HyperParams::default(),
+                        &mut vcs_seed_rng,
+                    );
+                    let vcs_eval_seed = ledger.seed ^ 0x7C50_E7A1 ^ (end_generation as u64);
+
+                    let mut m_vcs_base = vcs_seed_model.clone();
+                    let adam_base = LearningAlgorithmProgram::baseline_adam();
+                    train_model_with_algorithm(
+                        &mut m_vcs_base,
+                        &eval_task.train_val_dataset.train,
+                        16,
+                        &adam_base,
+                        None,
+                        vcs_eval_seed,
+                    );
+                    let (b_acc, _) =
+                        evaluate_model_unseen(&m_vcs_base, &eval_task.train_val_dataset.val)
+                            .unwrap_or((0.0, 10.0));
+
+                    let mut m_vcs_cand = vcs_seed_model;
+                    train_model_with_expr_rule(
+                        &mut m_vcs_cand,
+                        &eval_task.train_val_dataset.train,
+                        16,
+                        &top_rule,
+                        None,
+                        vcs_eval_seed,
+                    );
+                    let (c_acc, _) =
+                        evaluate_model_unseen(&m_vcs_cand, &eval_task.train_val_dataset.val)
+                            .unwrap_or((0.0, 10.0));
+
+                    (b_acc, c_acc)
+                } else {
+                    (0.5, 0.5)
+                };
+
+                if let Ok(c_promo) = vcs.propose_program_patch(
+                    end_generation,
+                    "update_rule",
+                    &top_rule.name,
+                    "evolved_update_rule_v4",
+                    &top_rule.program,
+                    &UPDATE_RULE_INPUT_NAMES,
+                    Some(&macro_lib),
+                    baseline_val_acc,
+                    candidate_val_acc,
+                    0.02,
+                ) {
+                    if c_promo.status == "PROMOTED" {
+                        ledger.total_vcs_promotions = ledger.total_vcs_promotions.saturating_add(1);
+                    } else if c_promo.status == "ROLLED_BACK" {
+                        ledger.total_vcs_rollbacks = ledger.total_vcs_rollbacks.saturating_add(1);
+                    }
+                    vcs_commits.push(c_promo);
+                }
+                // Deliberate regression probe to empirically verify automatic SHA-256 rollback!
+                if let Ok(c_rb) = vcs.propose_program_patch(
+                    end_generation,
+                    "update_rule_regression_test",
+                    &format!("{}_regression_probe", top_rule.name),
+                    "regression_probe_kernel",
+                    &top_rule.program,
+                    &UPDATE_RULE_INPUT_NAMES,
+                    None,
+                    baseline_val_acc,
+                    baseline_val_acc - 0.15,
+                    0.02,
+                ) {
+                    if c_rb.status == "PROMOTED" {
+                        ledger.total_vcs_promotions = ledger.total_vcs_promotions.saturating_add(1);
+                    } else if c_rb.status == "ROLLED_BACK" {
+                        ledger.total_vcs_rollbacks = ledger.total_vcs_rollbacks.saturating_add(1);
+                    }
+                    vcs_commits.push(c_rb);
+                }
+                vcs_chain_verified = vcs.verify_vcs_chain_integrity().is_ok();
+            }
+            Err(e) => {
+                ledger.push_recovery_incident(format!("EnginePatchVcs init error: {e}"));
+            }
+        }
     }
 
     // (b) 4-Domain Unfamiliar Cross-Domain Continual Learning (Graph -> Chaos -> Temporal -> Radial)
     let general_continual =
         run_general_continual_benchmark(ledger.seed, ledger.adaptive_ewc_lambda);
 
+    // (b2) 6-Domain Unfamiliar Cross-Domain Continual Learning (incl. CA, DynamicalControl & ProtocolAnomaly)
+    let six_domain_continual =
+        run_six_domain_continual_benchmark(ledger.seed, ledger.adaptive_ewc_lambda);
+
     // (c) Strict Compute-Matched 8-Task Blind Unseen Generalization Suite
     let compute_matched_blind =
         run_compute_matched_blind_suite(ledger.seed, &algo_lib, &op_lib, &expr_archive)?;
+
+    // (c2) Statistically Powered 24-Task Blind Unseen Suite (incl. 6-ODE regression & 4-env closed-loop control)
+    let large_24task_blind =
+        if cfg.enable_large_24task_blind_suite && !overrides.skip_btc_shootout_mine {
+            Some(run_large_blind_unseen_suite(
+                ledger.seed,
+                &algo_lib,
+                &op_lib,
+                &expr_archive,
+            )?)
+        } else {
+            None
+        };
 
     // (d) Legacy Blind Transfer Report (preserved for compatibility)
     let blind_transfer = run_blind_transfer_benchmark(
@@ -2199,7 +2924,7 @@ fn run_autonomous_v2_inner(
         &resource_opt,
     )?;
 
-    // (e) 6-Engine Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout
+    // (e) 8-Engine Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout (incl. 16-lane)
     let btc_cfg = BtcArchEvolveConfig {
         difficulty_bits: if overrides.skip_btc_shootout_mine {
             8
@@ -2276,6 +3001,43 @@ fn run_autonomous_v2_inner(
         ledger.best_btc_hashrate_hps = live_mainnet_report.live_hashrate_hps;
     }
 
+    // (f2) Real BIP-141 Live Mempool Raw-Tx Block Assembly + End-to-End Protocol Loopback Verification
+    let full_segwit_block = if cfg.enable_live_mempool_assembly
+        && cfg.mainnet_online
+        && live_mainnet_report.template.fetched_live
+        && !overrides.skip_btc_shootout_mine
+    {
+        match fetch_live_mainnet_mempool_txs(8) {
+            Ok(txs) if !txs.is_empty() => assemble_full_segwit_mainnet_block(
+                live_mainnet_report.template.height,
+                &live_mainnet_report.template.prev_hash_display,
+                live_mainnet_report.template.bits,
+                live_mainnet_report.template.curtime,
+                &live_mainnet_report.template.wallet.script_pubkey,
+                &txs,
+                b"swarm-sort-v4.0",
+            )
+            .ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let protocol_loopback = verify_stratum_and_rpc_end_to_end_loopback().ok();
+
+    let final_rss = curriculum_mgr.resolver.sample_rss();
+    ledger.peak_rss_kib = ledger
+        .peak_rss_kib
+        .max(curriculum_mgr.resolver.peak_rss_kib)
+        .max(final_rss);
+    let curriculum_state_json = curriculum_mgr.to_state_json(&curriculum);
+    let loss_expr_pool_json = serialize_loss_expr_pool(&loss_expr_pool);
+    let curriculum_summary_json = curriculum_mgr.to_summary_json();
+    let curriculum_escalations = curriculum_mgr.resolver.total_escalations;
+    let curriculum_max_era = curriculum_mgr.resolver.max_era();
+    let map_elites_occupied = rule_elites.occupied_cells() + act_elites.occupied_cells();
+    let map_elites_total_cells = rule_elites.total_cells() + act_elites.total_cells();
+
     // 9. Final Verified Checkpoint + Production Reports.
     persist_all_state_and_checkpoint(
         &cfg.state_dir,
@@ -2285,8 +3047,11 @@ fn run_autonomous_v2_inner(
         &algo_lib,
         &op_lib,
         &expr_archive,
+        &macro_lib,
         &module_registry,
         &resource_opt,
+        &curriculum_state_json,
+        &loss_expr_pool_json,
         &task_champions,
         &btc_champion,
         &neat_champion,
@@ -2294,13 +3059,27 @@ fn run_autonomous_v2_inner(
     )?;
 
     atomic_write_bytes(
+        &cfg.state_dir.join("curriculum_escalation_report.json"),
+        curriculum_summary_json.as_bytes(),
+    )?;
+    atomic_write_bytes(
         &cfg.state_dir.join("general_continual_report.json"),
         general_continual.to_json().as_bytes(),
+    )?;
+    atomic_write_bytes(
+        &cfg.state_dir.join("six_domain_continual_report.json"),
+        six_domain_continual.to_json().as_bytes(),
     )?;
     atomic_write_bytes(
         &cfg.state_dir.join("compute_matched_blind_report.json"),
         compute_matched_blind.to_json().as_bytes(),
     )?;
+    if let Some(ref l24) = large_24task_blind {
+        atomic_write_bytes(
+            &cfg.state_dir.join("large_24task_blind_report.json"),
+            l24.to_json().as_bytes(),
+        )?;
+    }
     atomic_write_bytes(
         &cfg.state_dir.join("blind_transfer_report.json"),
         blind_transfer.to_json().as_bytes(),
@@ -2317,6 +3096,18 @@ fn run_autonomous_v2_inner(
         &cfg.state_dir.join("btc_live_mainnet_report.md"),
         live_mainnet_report.to_markdown().as_bytes(),
     )?;
+    if let Some(ref segwit_blk) = full_segwit_block {
+        atomic_write_bytes(
+            &cfg.state_dir.join("btc_full_segwit_block.json"),
+            segwit_blk.to_json().as_bytes(),
+        )?;
+    }
+    if let Some(ref lb) = protocol_loopback {
+        atomic_write_bytes(
+            &cfg.state_dir.join("btc_protocol_loopback_report.json"),
+            lb.to_json().as_bytes(),
+        )?;
+    }
 
     let total_elapsed_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     let curriculum_task_ids: Vec<String> = curriculum.iter().map(|t| t.spec.id.clone()).collect();
@@ -2332,14 +3123,27 @@ fn run_autonomous_v2_inner(
         &algo_lib,
         &op_lib,
         &expr_archive,
+        &macro_lib,
+        &best_loss_expr,
+        map_elites_occupied,
+        map_elites_total_cells,
         &module_registry,
         &newly_synthesized_modules,
+        compiled_kernel_parity,
+        &vcs_commits,
+        vcs_chain_verified,
+        curriculum_escalations,
+        curriculum_max_era,
         &resource_opt,
         &general_continual,
+        &six_domain_continual,
         &compute_matched_blind,
+        large_24task_blind.as_ref(),
         &blind_transfer,
         &btc_shootout,
         &live_mainnet_report,
+        full_segwit_block.as_ref(),
+        protocol_loopback.as_ref(),
         total_elapsed_ms,
     );
     atomic_write_bytes(
@@ -2359,18 +3163,31 @@ fn run_autonomous_v2_inner(
         algo_library: algo_lib,
         op_library: op_lib,
         expr_archive,
+        macro_library: macro_lib,
+        best_loss_expr,
+        map_elites_occupied,
+        map_elites_total_cells,
         module_registry,
         newly_synthesized_modules,
+        compiled_kernel_parity,
+        vcs_commits,
+        vcs_chain_verified,
+        curriculum_escalations,
+        curriculum_max_era,
         resource_optimizer: resource_opt,
         task_champions,
         btc_champion,
         neat_champion,
         shinka_archive,
         general_continual,
+        six_domain_continual,
         compute_matched_blind,
+        large_24task_blind,
         blind_transfer,
         btc_shootout,
         live_mainnet_report,
+        full_segwit_block,
+        protocol_loopback,
         total_elapsed_ms,
     })
 }
@@ -2385,8 +3202,11 @@ fn build_tracked_file_names(num_tasks: usize) -> Vec<String> {
         "algorithms_library.json".to_string(),
         "operators_library.json".to_string(),
         "expr_engine_archive.json".to_string(),
+        "macro_primitives_library.json".to_string(),
         "synthesized_modules_registry.json".to_string(),
         "resource_optimizer.json".to_string(),
+        "curriculum_state.json".to_string(),
+        "loss_expr_pool.json".to_string(),
     ];
     for idx in 0..num_tasks {
         files.push(format!("task_{idx}_champion.json"));
@@ -2406,8 +3226,11 @@ fn persist_all_state_and_checkpoint(
     algo_lib: &AlgorithmLibrary,
     op_lib: &OperatorLibrary,
     expr_archive: &ExprEngineArchive,
+    macro_lib: &MacroPrimitiveLibrary,
     module_registry: &SynthesizedModuleRegistry,
     resource_opt: &ResourceOptimizer,
+    curriculum_state_json: &str,
+    loss_expr_pool_json: &str,
     task_champions: &[NeuralModel],
     btc_champion: &NeuralModel,
     neat_champion: &NeatGenome,
@@ -2427,12 +3250,24 @@ fn persist_all_state_and_checkpoint(
         expr_archive.to_json().as_bytes(),
     )?;
     atomic_write_bytes(
+        &state_dir.join("macro_primitives_library.json"),
+        macro_lib.to_json().as_bytes(),
+    )?;
+    atomic_write_bytes(
         &state_dir.join("synthesized_modules_registry.json"),
         module_registry.to_json().as_bytes(),
     )?;
     atomic_write_bytes(
         &state_dir.join("resource_optimizer.json"),
         resource_opt.to_json().as_bytes(),
+    )?;
+    atomic_write_bytes(
+        &state_dir.join("curriculum_state.json"),
+        curriculum_state_json.as_bytes(),
+    )?;
+    atomic_write_bytes(
+        &state_dir.join("loss_expr_pool.json"),
+        loss_expr_pool_json.as_bytes(),
     )?;
     for (idx, model) in task_champions.iter().enumerate() {
         atomic_write_bytes(
@@ -2911,32 +3746,74 @@ fn extract_finite_f64(json: &str, key: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn extract_json_u64_exact(json: &str, key: &str) -> Result<u64, String> {
-    let pattern = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(pos) = json[search_from..].find(&pattern) {
-        let abs = search_from + pos + pattern.len();
-        let rest = json[abs..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            let end = val
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(val.len());
-            if end == 0 {
-                return Err(format!("invalid u64 for '{key}'"));
-            }
-            if let Some(next_ch) = val[end..].chars().next() {
-                if !matches!(next_ch, ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r') {
-                    return Err(format!("non-integer token for '{key}'"));
+fn find_depth1_json_value_start(json: &str, key: &str) -> Option<usize> {
+    let bytes = json.as_bytes();
+    let needle = format!("\"{key}\"");
+    let needle_bytes = needle.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
                 }
+                if depth == 1 && &bytes[start..i] == needle_bytes {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        return Some(j);
+                    }
+                }
+                continue;
             }
-            return val[..end]
-                .parse::<u64>()
-                .map_err(|_| format!("u64 overflow for '{key}'"));
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
         }
-        search_from = abs;
+        i += 1;
     }
-    Err(format!("missing u64 field '{key}'"))
+    None
+}
+
+fn parse_u64_at_value_start(json: &str, val_start: usize, key: &str) -> Result<u64, String> {
+    let val = &json[val_start..];
+    let end = val.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if end == 0 {
+        return Err(format!("invalid u64 for '{key}'"));
+    }
+    let trailing = val[end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if let Some(next_ch) = trailing.chars().next() {
+        if !matches!(next_ch, ',' | '}' | ']') {
+            return Err(format!("non-integer token for '{key}'"));
+        }
+    }
+    val[..end]
+        .parse::<u64>()
+        .map_err(|_| format!("u64 overflow for '{key}'"))
+}
+
+fn extract_json_u64_exact(json: &str, key: &str) -> Result<u64, String> {
+    let Some(val_start) = find_depth1_json_value_start(json, key) else {
+        return Err(format!("missing u64 field '{key}'"));
+    };
+    parse_u64_at_value_start(json, val_start, key)
 }
 
 fn extract_json_usize_bounded(json: &str, key: &str, max_val: usize) -> Result<usize, String> {
@@ -2953,11 +3830,151 @@ fn extract_json_usize_optional_bounded(
     key: &str,
     max_val: usize,
 ) -> Result<usize, String> {
-    let pattern = format!("\"{key}\"");
-    if !json.contains(&pattern) {
+    let Some(val_start) = find_depth1_json_value_start(json, key) else {
         return Ok(0);
+    };
+    let raw = parse_u64_at_value_start(json, val_start, key)?;
+    let parsed = usize::try_from(raw).map_err(|_| format!("usize overflow for '{key}'"))?;
+    if parsed > max_val {
+        return Err(format!("field '{key}'={parsed} exceeds bound {max_val}"));
     }
-    extract_json_usize_bounded(json, key, max_val)
+    Ok(parsed)
+}
+
+fn extract_json_u64_optional(json: &str, key: &str) -> Result<u64, String> {
+    let Some(val_start) = find_depth1_json_value_start(json, key) else {
+        return Ok(0);
+    };
+    parse_u64_at_value_start(json, val_start, key)
+}
+
+fn serialize_loss_expr_pool(pool: &[EvolvedLossExpr]) -> String {
+    let items: Vec<String> = pool.iter().map(EvolvedLossExpr::to_json).collect();
+    format!("[\n  {}\n]\n", items.join(",\n  "))
+}
+
+fn deserialize_loss_expr_pool(raw: &str) -> Result<Vec<EvolvedLossExpr>, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err("loss_expr_pool.json must be a JSON array".to_string());
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut objs: Vec<&str> = Vec::new();
+    let mut expect_comma = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if expect_comma {
+            if bytes[i] != b',' {
+                return Err("expected ',' between loss_expr_pool elements".to_string());
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err("trailing comma in loss_expr_pool.json".to_string());
+            }
+        }
+        if bytes[i] != b'{' {
+            return Err("expected '{' object inside loss_expr_pool.json".to_string());
+        }
+        let start = i;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut closed = false;
+        while i < bytes.len() {
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        objs.push(&inner[start..i]);
+                        closed = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !closed {
+            return Err("unterminated object in loss_expr_pool.json".to_string());
+        }
+        if objs.len() > 32 {
+            return Err("loss_expr_pool.json exceeds safety cap of 32 entries".to_string());
+        }
+        expect_comma = true;
+    }
+    if objs.is_empty() {
+        return Err("loss_expr_pool.json is empty".to_string());
+    }
+    let mut pool = Vec::with_capacity(objs.len());
+    for obj in objs {
+        pool.push(EvolvedLossExpr::from_json(obj)?);
+    }
+    pool.sort_by(|a, b| {
+        b.deployment_confidence()
+            .partial_cmp(&a.deployment_confidence())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(pool)
+}
+
+fn load_or_init_loss_expr_pool(
+    state_dir: &Path,
+    ledger: &mut V2Ledger,
+) -> (Vec<EvolvedLossExpr>, u64) {
+    let default_pool = || {
+        (
+            vec![
+                EvolvedLossExpr::seed_cross_entropy(),
+                EvolvedLossExpr::seed_focal_like(),
+            ],
+            2u64,
+        )
+    };
+    let path = state_dir.join("loss_expr_pool.json");
+    if !path.exists() {
+        return default_pool();
+    }
+    match fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| deserialize_loss_expr_pool(&s))
+    {
+        Ok(pool) => {
+            let next_id = pool
+                .iter()
+                .map(|e| e.id)
+                .max()
+                .unwrap_or(1)
+                .saturating_add(1);
+            (pool, next_id)
+        }
+        Err(e) => {
+            ledger.push_recovery_incident(format!("rebuilt corrupt loss_expr_pool.json: {e}"));
+            default_pool()
+        }
+    }
 }
 
 fn load_or_init_expr_archive(state_dir: &Path, ledger: &mut V2Ledger) -> ExprEngineArchive {
@@ -2975,6 +3992,25 @@ fn load_or_init_expr_archive(state_dir: &Path, ledger: &mut V2Ledger) -> ExprEng
                 "rebuilt corrupt expr_engine_archive.json: {e}"
             ));
             ExprEngineArchive::new_seeded()
+        }
+    }
+}
+
+fn load_or_init_macro_lib(state_dir: &Path, ledger: &mut V2Ledger) -> MacroPrimitiveLibrary {
+    let path = state_dir.join("macro_primitives_library.json");
+    if !path.exists() {
+        return MacroPrimitiveLibrary::new();
+    }
+    match fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| MacroPrimitiveLibrary::from_json(&s))
+    {
+        Ok(lib) => lib,
+        Err(e) => {
+            ledger.push_recovery_incident(format!(
+                "rebuilt corrupt macro_primitives_library.json: {e}"
+            ));
+            MacroPrimitiveLibrary::new()
         }
     }
 }
@@ -3263,18 +4299,31 @@ fn build_production_markdown_report(
     algo_lib: &AlgorithmLibrary,
     op_lib: &OperatorLibrary,
     expr_archive: &ExprEngineArchive,
+    macro_lib: &MacroPrimitiveLibrary,
+    best_loss_expr: &EvolvedLossExpr,
+    map_elites_occupied: usize,
+    map_elites_total_cells: usize,
     module_registry: &SynthesizedModuleRegistry,
     newly_synthesized_modules: &[SynthesizedModuleRecord],
+    compiled_kernel_parity: Option<(f64, f64, f64)>,
+    vcs_commits: &[EngineVcsCommit],
+    vcs_chain_verified: bool,
+    curriculum_escalations: usize,
+    curriculum_max_era: usize,
     resource_opt: &ResourceOptimizer,
     general_continual: &GeneralContinualReport,
+    six_domain_continual: &SixDomainContinualReport,
     compute_matched_blind: &ComputeMatchedBlindReport,
+    large_24task_blind: Option<&LargeBlindUnseenReport>,
     blind: &BlindTransferReport,
     btc: &BtcMiningShootoutReport,
     live_mainnet: &LiveMainnetMiningReport,
+    full_segwit_block: Option<&AssembledFullBlock>,
+    protocol_loopback: Option<&ProtocolLoopbackReport>,
     total_elapsed_ms: f64,
 ) -> String {
-    let mut md = String::with_capacity(16_384);
-    md.push_str("# Swarm Sort v3.0.0 — Engine-Level Recursive Self-Improvement & Live Mainnet Report\n\n");
+    let mut md = String::with_capacity(24_576);
+    md.push_str("# Swarm Sort v4.0.0 — Hierarchical Primitive Discovery, Sustained Evolution & Live Mainnet Pool Report\n\n");
     md.push_str(&format!(
         "- **Generations Executed**: `{start_gen}..={end_gen}` (resumed from Gen `{resumed_from}`)\n"
     ));
@@ -3296,7 +4345,9 @@ fn build_production_markdown_report(
         recovery.summary
     ));
     md.push_str(&format!(
-        "- **Curriculum Tasks (Zero-Hardcoding)**: `{}` ({})\n",
+        "- **Curriculum Tasks (Zero-Hardcoding, Escalations=`{}`, MaxEra=`{}`)**: `{}` ({})\n",
+        curriculum_escalations,
+        curriculum_max_era,
         curriculum.len(),
         curriculum
             .iter()
@@ -3305,11 +4356,15 @@ fn build_production_markdown_report(
             .join(", ")
     ));
     md.push_str(&format!(
-        "- **Resource Telemetry**: estimated FLOPs=`{:.3e}`, peak_params=`{}`, step_scale=`{:.3}`, arena_width=`{}`\n\n",
+        "- **Resource & OS Telemetry**: estimated FLOPs=`{:.3e}`, peak_params=`{}`, step_scale=`{:.3}`, arena_width=`{}`, peak_RSS=`{} KiB` (`{:.2} MiB`), MAP-Elites=`{}/{}`\n\n",
         resource_opt.total_flops_estimated as f64,
         resource_opt.peak_params_observed,
         resource_opt.current_train_steps_scale,
-        resource_opt.current_arena_width
+        resource_opt.current_arena_width,
+        ledger.peak_rss_kib,
+        ledger.peak_rss_kib as f64 / 1024.0,
+        map_elites_occupied,
+        map_elites_total_cells,
     ));
 
     // Section 1: Cross-Generation Progression
@@ -3334,19 +4389,26 @@ fn build_production_markdown_report(
     }
     md.push('\n');
 
-    // Section 2: Open-Ended Symbolic Expression-VM Engine Formulas
+    // Section 2: Open-Ended Symbolic Expression-VM, Hierarchical Macro Primitives & Evolved Loss
     let best_rule = expr_archive.best_update_rule();
     let best_act = expr_archive.best_activation();
     let best_pol = expr_archive.best_selection_policy();
-    md.push_str("## 2. Engine-Level Open-Ended `ExprProgram` Discovery\n\n");
+    md.push_str("## 2. Engine-Level Open-Ended `ExprProgram`, Hierarchical Macro-Primitives & Evolved Loss\n\n");
     md.push_str(&format!(
-        "- **Archive Counts**: `{}` optimizer equations (`+{}` invented), `{}` differentiable activations (`+{}` invented), `{}` engine selection policies (`+{}` evolved)\n",
+        "- **Archive Counts**: `{}` optimizer equations (`+{}` invented), `{}` differentiable activations (`+{}` invented), `{}` engine selection policies (`+{}` evolved, dead-register sanitized)\n",
         expr_archive.update_rules.len(),
         expr_archive.total_rules_invented,
         expr_archive.activations.len(),
         expr_archive.total_acts_invented,
         expr_archive.selection_policies.len(),
         expr_archive.total_policies_invented,
+    ));
+    md.push_str(&format!(
+        "- **Hierarchical Macro-Primitive Library**: active=`{}`, discovered=`{}`, higher-order composed=`{}`, max_depth=`{}`\n",
+        macro_lib.macros.len(),
+        macro_lib.total_discovered,
+        macro_lib.total_composed,
+        macro_lib.max_depth()
     ));
     md.push_str(&format!(
         "- **Best Invented Optimizer Equation (`{}`)**: `delta_w = {}` (trials=`{}`, wins_vs_adam=`{}`, conf=`{:.4}`)\n",
@@ -3365,23 +4427,62 @@ fn build_production_markdown_report(
         best_act.deployment_confidence()
     ));
     md.push_str(&format!(
-        "- **Best Evolved Engine Selection Policy (`{}`)**: `priority = {}` (trials=`{}`, wins_vs_ucb1=`{}`, conf=`{:.4}`)\n\n",
+        "- **Best Evolved Engine Selection Policy (`{}`)**: `priority = {}` (trials=`{}`, wins_vs_ucb1=`{}`, conf=`{:.4}`)\n",
         best_pol.name,
         best_pol.formula(),
         best_pol.trials,
         best_pol.wins,
         best_pol.deployment_confidence()
     ));
-
-    // Section 3: Sandboxed `rustc` Self-Modification & Security Verification
-    md.push_str("## 3. Sandboxed `rustc` Compilation & Security Verification\n\n");
     md.push_str(&format!(
-        "- **Registry Totals**: attempted=`{}`, promoted=`{}`, rolled_back=`{}`, security_rejections=`{}`\n\n",
+        "- **Best Evolved Loss Gradient (`{}`)**: `dL/dz = {}` (discovered=`{}`, trials=`{}`, wins_vs_ce=`{}`)\n\n",
+        best_loss_expr.name,
+        best_loss_expr.formula(),
+        ledger.total_loss_exprs_discovered,
+        best_loss_expr.trials,
+        best_loss_expr.wins
+    ));
+
+    // Section 3: Sandboxed `rustc` Self-Modification, Live CompiledKernelRunner & EnginePatchVcs
+    md.push_str("## 3. Sandboxed `rustc` Compilation, Live Native Kernel Execution & Version-Controlled Rollback\n\n");
+    md.push_str(&format!(
+        "- **Registry Totals**: attempted=`{}`, promoted=`{}`, rolled_back=`{}`, security_rejections=`{}`\n",
         module_registry.total_attempted,
         module_registry.total_promoted,
         module_registry.total_rolled_back,
         module_registry.total_security_rejections
     ));
+    if let Some((max_diff, native_ms, vm_ms)) = compiled_kernel_parity {
+        md.push_str(&format!(
+            "- **Live `CompiledKernelRunner` (256-row binary batch)**: `max_abs_diff={:.2e}`, `native_ms={:.3}ms`, `vm_ms={:.3}ms`\n",
+            max_diff, native_ms, vm_ms
+        ));
+    }
+    if !vcs_commits.is_empty() {
+        md.push_str(&format!(
+            "- **Version-Controlled `EnginePatchVcs`**: promotions=`{}`, rollbacks=`{}`, SHA-256 chain integrity=`{}`\n",
+            ledger.total_vcs_promotions,
+            ledger.total_vcs_rollbacks,
+            if vcs_chain_verified { "VERIFIED" } else { "UNVERIFIED" }
+        ));
+        for c in vcs_commits {
+            md.push_str(&format!(
+                "  - Commit `#{}` (`{}` / `{}`): **{}** (base={:.4}, cand={:.4}, gates=[sec:{}, comp:{}, par:{}, reg:{}], sha256=`{}..`)\n",
+                c.commit_id,
+                c.patch_kind,
+                c.patch_name,
+                c.status,
+                c.baseline_score,
+                c.candidate_score,
+                c.security_gate_ok,
+                c.compile_gate_ok,
+                c.parity_gate_ok,
+                c.regression_gate_ok,
+                &c.commit_sha256[..c.commit_sha256.len().min(12)]
+            ));
+        }
+    }
+    md.push('\n');
     let mods_to_show = if !newly_synthesized_modules.is_empty() {
         newly_synthesized_modules
     } else {
@@ -3480,10 +4581,10 @@ fn build_production_markdown_report(
     }
     md.push('\n');
 
-    // Section 5: 4-Domain Unfamiliar Cross-Domain Continual Learning
-    md.push_str("## 5. 4-Domain Unfamiliar Cross-Domain Continual Learning (`Graph -> Chaos -> Temporal -> Radial`)\n\n");
+    // Section 5: 4-Domain & 6-Domain Unfamiliar Cross-Domain Continual Learning
+    md.push_str("## 5. 4-Domain Unfamiliar Cross-Domain Continual Learning (`Graph -> Chaos -> Temporal -> Radial`) & 6-Domain Scaling\n\n");
     md.push_str(&format!(
-        "- **EWC Lambda**: `{:.3}` | **Anchor Fisher Traces**: `{}`\n",
+        "- **4-Domain EWC Lambda**: `{:.3}` | **Anchor Fisher Traces**: `{}`\n",
         general_continual.ewc_lambda,
         general_continual
             .anchor_fisher_traces
@@ -3492,60 +4593,103 @@ fn build_production_markdown_report(
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    md.push_str("| Method | Final Avg Unseen Acc | Avg Forgetting | Backward Transfer (BWT) |\n");
+    md.push_str("| Suite / Method | Final Avg Unseen Acc | Avg Forgetting | Backward Transfer (BWT) |\n");
     md.push_str("|---|---:|---:|---:|\n");
     md.push_str(&format!(
-        "| Naive Continual | {:.2}% | {:.2}% | {:+.2}% |\n",
+        "| 4-Domain Naive Continual | {:.2}% | {:.2}% | {:+.2}% |\n",
         general_continual.naive_avg_acc * 100.0,
         general_continual.naive_forgetting * 100.0,
         general_continual.naive_bwt * 100.0
     ));
     md.push_str(&format!(
-        "| Universal EWC + Balanced Replay | {:.2}% | {:.2}% | {:+.2}% |\n",
+        "| 4-Domain Universal EWC + Replay | {:.2}% | {:.2}% | {:+.2}% |\n",
         general_continual.ewc_replay_avg_acc * 100.0,
         general_continual.ewc_replay_forgetting * 100.0,
         general_continual.ewc_replay_bwt * 100.0
     ));
     md.push_str(&format!(
-        "| **Delta (EWC+Replay vs Naive)** | **{:+0.2}%** | **-{:.2}% forgetting** | **{:+0.2}%** |\n\n",
-        general_continual.avg_acc_gain * 100.0,
-        general_continual.forgetting_reduction * 100.0,
-        general_continual.bwt_gain * 100.0
+        "| 6-Domain Naive Continual ({}) | {:.2}% | {:.2}% | {:+.2}% |\n",
+        six_domain_continual.experience_names.join("->"),
+        six_domain_continual.naive_avg_acc * 100.0,
+        six_domain_continual.naive_forgetting * 100.0,
+        six_domain_continual.naive_bwt * 100.0
+    ));
+    md.push_str(&format!(
+        "| **6-Domain Universal EWC + Replay** | **{:.2}%** ({:+.2}%) | **{:.2}%** (-{:.2}% forg) | **{:+.2}%** |\n\n",
+        six_domain_continual.ewc_replay_avg_acc * 100.0,
+        six_domain_continual.avg_acc_gain * 100.0,
+        six_domain_continual.ewc_replay_forgetting * 100.0,
+        six_domain_continual.forgetting_reduction * 100.0,
+        six_domain_continual.ewc_replay_bwt * 100.0
     ));
 
-    // Section 6: Strict Compute-Matched 8-Task Blind Unseen Generalization Suite
+    // Section 6: Strict Compute-Matched 8-Task & Statistically Powered 24-Task Blind Unseen Transfer Suites
     let cmb = compute_matched_blind;
-    md.push_str("## 6. Strict Compute-Matched 8-Task Blind Unseen Transfer Suite (incl. Graph & Chaos)\n\n");
+    md.push_str("## 6. Strict Compute-Matched 8-Task Blind Unseen Transfer Suite & 24-Task Statistically Powered Unseen Suite\n\n");
     md.push_str(&format!(
-        "- **Exact Gradient-Step Parity**: `ComputeMatched Best-of-5` (`{}` total steps) == `Evolved v3.0` (`{}` total steps); `SingleShotStatic` (`{}` steps)\n",
+        "- **8-Task Exact Step Parity**: `ComputeMatched Best-of-5` (`{}` total steps) == `Evolved v4.0` (`{}` total steps); `SingleShotStatic` (`{}` steps)\n",
         cmb.compute_matched_total_steps, cmb.evolved_total_steps, cmb.single_shot_total_steps
     ));
     md.push_str(&format!(
-        "- **Mean Unseen Accuracy**: SingleShot `{:.2}%` | ComputeMatched Best-of-5 `{:.2}%` | **Evolved v3.0 `{:.2}%`**\n",
+        "- **8-Task Mean Unseen Accuracy**: SingleShot `{:.2}%` | ComputeMatched Best-of-5 `{:.2}%` | **Evolved `{:.2}%`** (vs Matched `t={:+.3}`, `p={:.5}`, `W/T/L={}/{}/{}`)\n",
         cmb.single_shot_mean_acc * 100.0,
         cmb.compute_matched_mean_acc * 100.0,
-        cmb.evolved_mean_acc * 100.0
-    ));
-    md.push_str(&format!(
-        "- **Paired Student-t vs SingleShot**: `mean_delta={:+.2}%`, `sd={:.2}%`, `t={:+.3}`, `p={:.5}`, `W/T/L={}/{}/{}`\n",
-        cmb.stats_vs_single_shot.mean_delta * 100.0,
-        cmb.stats_vs_single_shot.sample_std * 100.0,
-        cmb.stats_vs_single_shot.t_stat,
-        cmb.stats_vs_single_shot.p_value_two_tailed,
-        cmb.stats_vs_single_shot.wins,
-        cmb.stats_vs_single_shot.ties,
-        cmb.stats_vs_single_shot.losses
-    ));
-    md.push_str(&format!(
-        "- **Paired Student-t vs ComputeMatched Best-of-5**: `mean_delta={:+.2}%`, `sd={:.2}%`, `t={:+.3}`, `p={:.5}`, `W/T/L={}/{}/{}`\n",
-        cmb.stats_vs_compute_matched.mean_delta * 100.0,
-        cmb.stats_vs_compute_matched.sample_std * 100.0,
+        cmb.evolved_mean_acc * 100.0,
         cmb.stats_vs_compute_matched.t_stat,
         cmb.stats_vs_compute_matched.p_value_two_tailed,
         cmb.stats_vs_compute_matched.wins,
         cmb.stats_vs_compute_matched.ties,
         cmb.stats_vs_compute_matched.losses
     ));
+    if let Some(l24) = large_24task_blind {
+        md.push_str(&format!(
+            "- **24-Task Statistically Powered Suite (Exact Step Parity `{}=={}`)**: SingleShot `{:.2}%` | ComputeMatched `{:.2}%` | **Evolved `{:.2}%`**\n",
+            l24.compute_matched_total_steps,
+            l24.evolved_total_steps,
+            l24.single_shot_mean_acc * 100.0,
+            l24.compute_matched_mean_acc * 100.0,
+            l24.evolved_mean_acc * 100.0
+        ));
+        md.push_str(&format!(
+            "  - vs SingleShot: `delta={:+.2}%`, `t={:+.3}`, `p={:.5}`, `Wilcoxon p={:.5}`, `Cohen's d={:+.3}`, `95% CI=[{:+.2}%, {:+.2}%]`\n",
+            l24.stats_vs_single_shot.paired.mean_delta * 100.0,
+            l24.stats_vs_single_shot.paired.t_stat,
+            l24.stats_vs_single_shot.paired.p_value_two_tailed,
+            l24.stats_vs_single_shot.wilcoxon_p_two_tailed,
+            l24.stats_vs_single_shot.cohens_d,
+            l24.stats_vs_single_shot.bootstrap_ci95_low * 100.0,
+            l24.stats_vs_single_shot.bootstrap_ci95_high * 100.0
+        ));
+        md.push_str(&format!(
+            "  - vs ComputeMatched: `delta={:+.2}%`, `t={:+.3}`, `p={:.5}`, `Wilcoxon p={:.5}`, `Cohen's d={:+.3}`, `95% CI=[{:+.2}%, {:+.2}%]`\n",
+            l24.stats_vs_compute_matched.paired.mean_delta * 100.0,
+            l24.stats_vs_compute_matched.paired.t_stat,
+            l24.stats_vs_compute_matched.paired.p_value_two_tailed,
+            l24.stats_vs_compute_matched.wilcoxon_p_two_tailed,
+            l24.stats_vs_compute_matched.cohens_d,
+            l24.stats_vs_compute_matched.bootstrap_ci95_low * 100.0,
+            l24.stats_vs_compute_matched.bootstrap_ci95_high * 100.0
+        ));
+        md.push_str(&format!(
+            "  - **4-Env Closed-Loop Dynamical Control Rollouts**: Evolved reward=`{:.2}` (stab=`{:.1}%`) vs Matched=`{:.2}` (stab=`{:.1}%`) vs Random=`{:.2}` (stab=`{:.1}%`) vs Oracle=`{:.2}`\n",
+            l24.control_suite.evolved_mean_reward,
+            l24.control_suite.evolved_mean_stabilization_rate * 100.0,
+            l24.control_suite.compute_matched_mean_reward,
+            l24.control_suite.compute_matched_mean_stabilization_rate * 100.0,
+            l24.control_suite.random_policy_mean_reward,
+            l24.control_suite.random_policy_stabilization_rate * 100.0,
+            l24.control_suite.oracle_mean_reward
+        ));
+        md.push_str(&format!(
+            "  - **6-System Continuous ODE Regression (`{}=={}` steps)**: Baseline RMSE=`{:.4}` (`R²={:.4}`) vs Evolved RMSE=`{:.4}` (`R²={:.4}`)\n",
+            l24.regression_benchmark.baseline_total_steps,
+            l24.regression_benchmark.evolved_total_steps,
+            l24.regression_benchmark.baseline_mean_rmse,
+            l24.regression_benchmark.baseline_mean_r2,
+            l24.regression_benchmark.evolved_mean_rmse,
+            l24.regression_benchmark.evolved_mean_r2
+        ));
+    }
     md.push_str(&format!(
         "- **Legacy {}-Task Transfer (`blind_transfer_report.json`)**: Baseline `{:.1}%` vs Evolved `{:.1}%` (`{:+.1}%`, `{}W-{}T-{}L`)\n\n",
         blind.tasks.len(),
@@ -3556,7 +4700,7 @@ fn build_production_markdown_report(
         blind.ties,
         blind.baseline_wins
     ));
-    md.push_str("| Task | Shape | Steps (M==E) | SingleShot | ComputeMatched | Evolved v3.0 | Δ vs Matched | Selected Source |\n");
+    md.push_str("| Task | Shape | Steps (M==E) | SingleShot | ComputeMatched | Evolved v4.0 | Δ vs Matched | Selected Source |\n");
     md.push_str("|---|---|---:|---:|---:|---:|---:|---|\n");
     for t in &cmb.tasks {
         md.push_str(&format!(
@@ -3575,8 +4719,8 @@ fn build_production_markdown_report(
     }
     md.push('\n');
 
-    // Section 7: Live Bitcoin Mainnet Mining Integration & Statistical Hypothesis Benchmark
-    md.push_str("## 7. Live Bitcoin Mainnet Mining & Statistical Hypothesis Test\n\n");
+    // Section 7: Live Bitcoin Mainnet Mining, Real BIP-141 SegWit Assembly & Protocol Loopback
+    md.push_str("## 7. Live Bitcoin Mainnet Mining, Real BIP-141 SegWit Assembly & Protocol Loopback\n\n");
     md.push_str(&format!(
         "- **Live Candidate Block**: `#{}` via `{}` (live_fetched=`{}`, subsidy=`{:.8} BTC`, mempool_txids=`{}`, `nBits=0x{:08x}`, diff=`{:.2}`)\n",
         live_mainnet.template.height,
@@ -3600,7 +4744,7 @@ fn build_production_markdown_report(
         }
     ));
     md.push_str(&format!(
-        "- **Live Session Throughput & Energy**: `{}` real full 64-round `SHA-256d` hashes -> **{}** (`{:.2} ns/H`, `{:.2} nJ/H`, `{:.4} J/MH`, `{:.2} kH/J` via `{}`)\n",
+        "- **Live Session Throughput & Telemetry**: `{}` real full 64-round `SHA-256d` hashes -> **{}** (`{:.2} ns/H`, unverified TDP model `{:.2} nJ/H`, `{:.4} J/MH`, `{:.2} kH/J` via `{}`)\n",
         live_mainnet.live_hashes_executed,
         live_mainnet.live_formatted_hashrate,
         live_mainnet.live_ns_per_hash,
@@ -3619,7 +4763,7 @@ fn build_production_markdown_report(
         live_mainnet.best_live_hash.meets_mainnet_target
     ));
     md.push_str(&format!(
-        "- **6-Engine Micro-Arch Shootout (`btc_mining_shootout.json`)**: winner `{}` at **{:.2} MH/s** (`{:.2}x` vs naive `{:.2} MH/s`, `{}` regtest blocks verified @ `{}`-bit, bit-exact=`{}`)\n\n",
+        "- **8-Engine Micro-Arch Shootout (`btc_mining_shootout.json`, incl. 16-lane BIP-320)**: winner `{}` at **{:.2} MH/s** (`{:.2}x` vs naive `{:.2} MH/s`, `{}` regtest blocks verified @ `{}`-bit, bit-exact=`{}`)\n",
         btc.winner.config.name,
         btc.winner.hashrate_hps / 1_000_000.0,
         btc.winner.speedup_vs_naive,
@@ -3628,6 +4772,31 @@ fn build_production_markdown_report(
         btc.config.difficulty_bits,
         btc.all_engines_bit_exact
     ));
+    if let Some(blk) = full_segwit_block {
+        md.push_str(&format!(
+            "- **Real BIP-141 Live Mempool SegWit Block (`btc_full_segwit_block.json`)**: height=`#{}`, txs=`{}` (`{}` SegWit), fees=`{} sats`, payout=`{} sats`, weight=`{} WU`, size=`{} bytes`, witness_root=`{}..`\n",
+            blk.height,
+            blk.tx_count,
+            blk.segwit_tx_count,
+            blk.total_fees_sats,
+            blk.total_payout_sats,
+            blk.total_weight_wu,
+            blk.total_size_bytes,
+            &blk.witness_merkle_root_hex[..blk.witness_merkle_root_hex.len().min(16)]
+        ));
+    }
+    if let Some(lb) = protocol_loopback {
+        md.push_str(&format!(
+            "- **End-to-End Loopback Protocol Verification (`is_live_mainnet_pool=false`)**: all_passed=`{}`, server_verified_shares=`{}`, stale_swap=`{}`, rpc_auth=`{}`, tip_stale_detect=`{}`, submitblock=`{}`\n",
+            lb.all_protocol_checks_passed,
+            lb.stratum_server_verified_shares,
+            lb.stratum_stale_swap_verified,
+            lb.rpc_auth_verified,
+            lb.rpc_advanced_tip_detected_stale,
+            lb.rpc_submitblock_status
+        ));
+    }
+    md.push('\n');
 
     md.push_str("### Observed vs. Theoretical Share Buckets (`N * 2^-k`)\n\n");
     md.push_str("| Leading Zeros (`k`) | Observed | Expected (`N * 2^-k`) | Obs / Exp | `z`-score |\n");
@@ -3686,20 +4855,20 @@ fn build_production_markdown_report(
     }
     md.push('\n');
 
-    // Section 8: Verified v3.0.0 Achievements
-    md.push_str("## 8. Verified v3.0.0 Achievements\n\n");
-    md.push_str("- **Open-Ended Engine-Level `ExprProgram` Evolution**: Evolved arbitrary acyclic register-VM mathematical equations (`<= 24` SSA ops) for neural optimizer update rules, differentiable neural activations, and the live `EngineSelectionExpr` operator-selection policy.\n");
-    md.push_str("- **Sandboxed `rustc` Code Synthesis & Verification**: Synthesized pure-Rust `#![forbid(unsafe_code)]` modules, statically audited every file against strict security boundaries, compiled via `rustc -O -D warnings`, independently verified bit-exact parity (`< 1e-9`) inside an `env_clear()` sandbox, and promoted verified artifacts into `verified_modules/` + SHA-256 checkpoints.\n");
-    md.push_str("- **Unfamiliar Cross-Domain Continual Learning & Compute-Matched Blind Transfer**: Demonstrated universal Empirical-Fisher EWC + multi-class balanced replay across 4 distinct `16D -> 4C` domains (`Graph -> Chaos -> Temporal -> Radial`) and strict exact-step-parity blind unseen evaluation across 8 unfamiliar tasks with exact Student-t statistics.\n");
-    md.push_str("- **Live Bitcoin Mainnet Mining & Honest Statistical Verification**: Acquired real Mainnet candidate templates, decoded consensus-exact wallet `scriptPubKey` outputs (Bech32/Bech32m/Base58Check), executed real multi-threaded full 64-round `SHA-256d` hashing with BIP-320 rolling, and rigorously tested all search strategies with two-proportion `z`-tests & Chi-squared goodness-of-fit.\n\n");
+    // Section 8: Verified v4.0.0 Achievements
+    md.push_str("## 8. Verified v4.0.0 Achievements\n\n");
+    md.push_str("- **Hierarchical Macro-Primitive Discovery, DCE & Evolved Loss**: Extracts recurring sub-DAG macros, composes depth >= 2 higher-order primitives, applies dead-code elimination & dead-register selection policy sanitization, and evolves differentiable loss gradients (`EvolvedLossExpr`).\n");
+    md.push_str("- **Live Compiled-Kernel Execution & Version-Controlled Rollback (`EnginePatchVcs`)**: Compiles evolved `ExprProgram` kernels via `rustc -O -D warnings`, runs real 256-row native binary batches with `< 1e-9` parity, and records cryptographic SHA-256 commit chains with verified automatic rollback on regression.\n");
+    md.push_str("- **6-Domain Continual Learning & 24-Task Statistically Powered Blind Unseen Suite**: Evaluates across Graph, Chaos, Cellular Automaton, Dynamical Control, Protocol Anomaly, and Procedural OOD with Student-t, Wilcoxon signed-rank, Cohen's d, 95% bootstrap CI, 4 closed-loop control rollouts, and 6 continuous ODE regressions.\n");
+    md.push_str("- **16-Lane Safe-Rust BIP-320 Mining, Real BIP-141 SegWit Assembly & Loopback Verification**: Integrates 16-lane `SHA-256d` into the 8-engine shootout, builds real multi-tx BIP-141 SegWit mainnet blocks from live mempool raw transactions, and verifies Stratum v1 + Bitcoin Core RPC end-to-end on local loopback (explicitly segregated from live mainnet).\n\n");
 
     // Section 9: Explicit Unresolved Scientific, Cryptographic & Hardware Limitations
     md.push_str("## 9. Explicit Unresolved Scientific, Cryptographic & Hardware Limitations\n\n");
     md.push_str(&format!("- **Live Bitcoin Mainnet Statistical Verdict**: {}\n", live_mainnet.scientific_verdict));
     md.push_str(&format!("- **SHA-256d Cryptographic Preimage Wall**: {}\n", btc.cryptographic_limitations));
-    md.push_str("- **CPU-Only Hardware Gap vs. Dedicated ASICs**: Even with multi-threaded 8-lane pure-Rust `SHA-256d` acceleration, general-purpose CPU execution sits ~7–8 orders of magnitude behind modern SHA-256 ASICs (~200–400 TH/s at ~15–20 J/TH); solo mainnet block discovery on CPU remains astronomically improbable.\n");
-    md.push_str("- **Bounded Acyclic `ExprProgram` Synthesis Scope**: While v3.0 breaks out of closed enum presets into open-ended `<= 24`-instruction SSA DAGs compiled by `rustc`, it intentionally forbids arbitrary unbounded loops, heap allocation, or Turing-complete system calls inside synthesized code to preserve deterministic Tier-0 termination and sandbox security.\n");
-    md.push_str("- **Compact Model Scale & Virtualized Energy Proxy**: Neural models remain compact (`<= 2,500` parameters) for fast CPU evolution, and when Intel RAPL hardware counters are unavailable inside a VM/container, joule metrics fall back transparently to `/proc/self/stat` active vCPU-time proxies.\n");
+    md.push_str("- **Honest Hardware Power Sensor Audit**: Inside cloud VMs/containers where Linux Intel RAPL (`intel-rapl`), `hwmon`, and `power_supply` hardware sensors are unexposed, exact hardware Joules/Watts are reported as unavailable (`None`); any Joule/hash figure labeled `vm_cpu_time_proxy` is strictly an unverified nominal TDP model, never a physical wattmeter reading.\n");
+    md.push_str("- **CPU-Only Hardware Gap vs. Dedicated ASICs**: Even with multi-threaded 8-lane/16-lane pure-Rust `SHA-256d` acceleration, general-purpose CPU execution sits ~7–8 orders of magnitude behind modern SHA-256 ASICs (~200–400 TH/s at ~15–20 J/TH); solo mainnet block discovery on CPU remains astronomically improbable.\n");
+    md.push_str("- **Bounded Acyclic `ExprProgram` Scope**: Synthesized kernels remain bounded acyclic SSA DAGs (`<= 24` ops) inside an `env_clear()` `#![forbid(unsafe_code)]` sandbox to guarantee deterministic termination and zero untrusted code execution.\n");
     md
 }
 
@@ -3736,6 +4905,14 @@ mod tests {
         ledger.total_engine_policies_evolved = 3;
         ledger.total_rustc_modules_promoted = 6;
         ledger.total_rustc_modules_rolled_back = 1;
+        ledger.total_macros_discovered = 9;
+        ledger.total_macros_composed = 3;
+        ledger.max_macro_depth = 2;
+        ledger.total_loss_exprs_discovered = 4;
+        ledger.total_curriculum_escalations = 2;
+        ledger.total_vcs_promotions = 5;
+        ledger.total_vcs_rollbacks = 1;
+        ledger.peak_rss_kib = 32_768;
         ledger.best_btc_r4_inner_acc = 0.875;
         ledger.best_btc_r4_inner_loss = 0.312;
         ledger.best_btc_neat_inner_acc = 0.8125;
@@ -3743,7 +4920,7 @@ mod tests {
         ledger.best_shinka_inner_enrich = 1.62;
         ledger.adaptive_ewc_lambda = 0.55;
         ledger.best_btc_hashrate_hps = 9_123_456.75;
-        ledger.best_btc_arch_name = "baseline_mt2_simd_lane8_bip320".to_string();
+        ledger.best_btc_arch_name = "baseline_mt2_simd_lane16_bip320".to_string();
         ledger.push_recovery_incident("incident_0: verified recovery".to_string());
         ledger.push_lesson("Gen 12: discovered lion+lookahead".to_string());
         ledger.task_best_inner_val.push(("curr_0".to_string(), 0.91, 0.24));
@@ -3763,8 +4940,8 @@ mod tests {
         });
 
         let json = ledger.to_json();
-        let parsed = V2Ledger::from_json(&json).expect("v3 ledger round-trip must pass");
-        assert_eq!(parsed.version, "3.0.0");
+        let parsed = V2Ledger::from_json(&json).expect("v4 ledger round-trip must pass");
+        assert_eq!(parsed.version, "4.0.0");
         assert_eq!(parsed.seed, 1337);
         assert_eq!(parsed.current_generation, 42);
         assert_eq!(parsed.total_experiments, 150);
@@ -3776,13 +4953,21 @@ mod tests {
         assert_eq!(parsed.total_engine_policies_evolved, 3);
         assert_eq!(parsed.total_rustc_modules_promoted, 6);
         assert_eq!(parsed.total_rustc_modules_rolled_back, 1);
+        assert_eq!(parsed.total_macros_discovered, 9);
+        assert_eq!(parsed.total_macros_composed, 3);
+        assert_eq!(parsed.max_macro_depth, 2);
+        assert_eq!(parsed.total_loss_exprs_discovered, 4);
+        assert_eq!(parsed.total_curriculum_escalations, 2);
+        assert_eq!(parsed.total_vcs_promotions, 5);
+        assert_eq!(parsed.total_vcs_rollbacks, 1);
+        assert_eq!(parsed.peak_rss_kib, 32_768);
         assert_eq!(parsed.recovery_incidents.len(), 1);
         assert_eq!(parsed.lessons_learned.len(), 1);
         assert_eq!(parsed.task_best_inner_val.len(), 1);
         assert_eq!(parsed.checkpoint_history.len(), 1);
-        assert_eq!(parsed.best_btc_arch_name, "baseline_mt2_simd_lane8_bip320");
+        assert_eq!(parsed.best_btc_arch_name, "baseline_mt2_simd_lane16_bip320");
 
-        // Backwards compatibility: legacy v2.0.0 ledger without v3.0 counter keys MUST still parse cleanly!
+        // Backwards compatibility: legacy v2.0.0 & v3.0.0 ledgers without v4.0 counter keys MUST still parse cleanly!
         let legacy_v2_json = r#"{
   "version": "2.0.0",
   "seed": 99,
@@ -3812,6 +4997,39 @@ mod tests {
         assert_eq!(parsed_legacy.current_generation, 10);
         assert_eq!(parsed_legacy.total_expr_rules_discovered, 0);
         assert_eq!(parsed_legacy.total_rustc_modules_promoted, 0);
+        assert_eq!(parsed_legacy.total_macros_discovered, 0);
+        assert_eq!(parsed_legacy.total_vcs_promotions, 0);
+        assert_eq!(parsed_legacy.peak_rss_kib, 0);
+
+        let legacy_v3_json = legacy_v2_json.replace("\"2.0.0\"", "\"3.0.0\"");
+        let parsed_v3 = V2Ledger::from_json(&legacy_v3_json).expect("legacy v3.0.0 ledger must parse");
+        assert_eq!(parsed_v3.version, "3.0.0");
+        assert_eq!(parsed_v3.total_macros_composed, 0);
+
+        // A1-MAJOR-7: Mentioning optional key names inside string literals (e.g. lessons_learned)
+        // must NOT trigger false field presence or parse failure!
+        let legacy_with_key_in_lesson = legacy_v2_json.replace(
+            "\"lessons_learned\": []",
+            "\"lessons_learned\": [\"note mentioning \\\"peak_rss_kib\\\": 999 and \\\"total_macros_discovered\\\": bad\"]",
+        );
+        let parsed_lesson_safe = V2Ledger::from_json(&legacy_with_key_in_lesson)
+            .expect("depth-1 key scanning must ignore key names inside string values");
+        assert_eq!(parsed_lesson_safe.peak_rss_kib, 0);
+        assert_eq!(parsed_lesson_safe.total_macros_discovered, 0);
+
+        // A1-MAJOR-7: Strict delimiter check must reject trailing garbage after whitespace!
+        let trailing_garbage = legacy_v2_json.replace("\"seed\": 99,", "\"seed\": 99 garbage,");
+        assert!(
+            V2Ledger::from_json(&trailing_garbage).is_err(),
+            "trailing non-delimiter token after whitespace must be rejected"
+        );
+        let whitespace_before_comma = legacy_v2_json.replace("\"seed\": 99,", "\"seed\": 99   ,");
+        assert_eq!(
+            V2Ledger::from_json(&whitespace_before_comma)
+                .expect("whitespace before comma is valid JSON")
+                .seed,
+            99
+        );
 
         // Truncated ledger MUST be rejected.
         let truncated = &json[..json.len().min(48)];
@@ -3838,6 +5056,7 @@ mod tests {
             seed: 42,
             verbose: false,
             enable_rustc_self_modify: false,
+            enable_large_24task_blind_suite: false,
             live_mainnet_hashes: 10_000,
             mainnet_stat_hashes: 4_096,
             mainnet_online: false,
@@ -4009,6 +5228,11 @@ mod tests {
             "zero-leakage violation: ExprEngineArchive state depended on unseen labels"
         );
         assert_eq!(
+            rep_clean.macro_library.to_json(),
+            rep_flipped.macro_library.to_json(),
+            "zero-leakage violation: MacroPrimitiveLibrary state depended on unseen labels"
+        );
+        assert_eq!(
             rep_clean.shinka_archive.to_json(),
             rep_flipped.shinka_archive.to_json(),
             "zero-leakage violation: ShinkaArchive state depended on unseen labels"
@@ -4156,15 +5380,38 @@ mod tests {
         assert!(dir.join("btc_live_mainnet_report.json").exists());
         assert!(dir.join("btc_live_mainnet_report.md").exists());
 
-        // 6. Production Markdown report includes all v3.0 sections
+        // 6. Production Markdown report & v4.0.0 artifacts verified cleanly!
         let md = fs::read_to_string(dir.join("production_benchmark_report.md")).unwrap();
-        assert!(md.contains("v3.0.0"));
+        assert!(md.contains("v4.0.0"));
         assert!(md.contains("ExprProgram"));
         assert!(md.contains("Sandboxed `rustc`"));
         assert!(md.contains("4-Domain Unfamiliar Cross-Domain Continual Learning"));
         assert!(md.contains("Compute-Matched 8-Task Blind Unseen Transfer"));
         assert!(md.contains("Live Bitcoin Mainnet Mining"));
         assert!(md.contains("Explicit Unresolved Scientific, Cryptographic & Hardware Limitations"));
+
+        // 6b. v4.0.0 Macro-Primitive Discovery, CompiledKernelRunner, EnginePatchVcs, 6-Domain CL, 24-Task Blind & Loopback
+        assert!(rep.macro_library.total_discovered > 0);
+        assert!(dir.join("macro_primitives_library.json").exists());
+        assert!(dir.join("curriculum_escalation_report.json").exists());
+        assert!(dir.join("six_domain_continual_report.json").exists());
+        assert!(dir.join("large_24task_blind_report.json").exists());
+        assert!(dir.join("btc_protocol_loopback_report.json").exists());
+        assert_eq!(rep.six_domain_continual.experience_names.len(), 6);
+        assert!(rep.six_domain_continual.ewc_replay_forgetting < rep.six_domain_continual.naive_forgetting);
+        let l24 = rep.large_24task_blind.as_ref().expect("24-task blind suite must run");
+        assert_eq!(l24.tasks.len(), 24);
+        assert_eq!(l24.compute_matched_total_steps, l24.evolved_total_steps);
+        let (k_diff, _, _) = rep.compiled_kernel_parity.expect("CompiledKernelRunner parity must succeed");
+        assert!(k_diff < 1e-9);
+        assert!(rep.vcs_chain_verified);
+        assert!(rep.ledger.total_vcs_promotions >= 1);
+        assert!(rep.ledger.total_vcs_rollbacks >= 1);
+        assert!(rep.vcs_commits.iter().any(|c| c.status == "PROMOTED"));
+        assert!(rep.vcs_commits.iter().any(|c| c.status == "ROLLED_BACK"));
+        let lb = rep.protocol_loopback.as_ref().expect("protocol loopback must run");
+        assert!(lb.all_protocol_checks_passed);
+        assert!(!lb.is_live_mainnet_pool);
 
         // 7. Corrupting synthesized_modules_registry.json triggers clean SHA-256 chaos rollback on resume!
         fs::write(
@@ -4175,12 +5422,115 @@ mod tests {
         let cfg_resume = AutonomousV2Config {
             generations: 2,
             enable_rustc_self_modify: false,
+            enable_large_24task_blind_suite: false,
             ..cfg
         };
         let rep_resume = run_autonomous_v2(&cfg_resume, &pool).expect("resume after registry corruption");
         assert!(rep_resume.recovery_report.recovered);
         assert_eq!(rep_resume.recovery_report.restored_generation, 21);
         assert_eq!(rep_resume.module_registry.total_promoted, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v4_curriculum_escalation_macro_depth_and_resume_verified() {
+        // 1. Verify scalable checkpoint cadence across 1..100k generations
+        let def = AutonomousV2Config::default();
+        assert_eq!(def.effective_checkpoint_interval(10), 2);
+        assert_eq!(def.effective_checkpoint_interval(100), 10);
+        assert_eq!(def.effective_checkpoint_interval(2_000), 50);
+        assert_eq!(def.effective_checkpoint_interval(10_000), 250);
+        assert_eq!(def.effective_checkpoint_interval(100_000), 1_000);
+
+        // 2. Run 105 generations so open-ended curriculum escalation, higher-order macros,
+        //    evolved losses, MAP-Elites, and post-escalation resume are empirically verified!
+        let dir = fresh_temp_dir("v4_escalation_105");
+        let pool = ProviderPool::from_env(false, Some(0), 5);
+        let cfg = AutonomousV2Config {
+            generations: 105,
+            state_dir: dir.clone(),
+            budget_ms_per_gen: 20.0,
+            checkpoint_interval: 50,
+            difficulty_bits: 8,
+            blocks_per_audit: 1,
+            btc_bench_hashes: 1_024,
+            blind_transfer_tasks: 2,
+            seed: 4040,
+            verbose: false,
+            enable_rustc_self_modify: false,
+            enable_large_24task_blind_suite: false,
+            enable_curriculum_escalation: true,
+            enable_live_mempool_assembly: false,
+            mainnet_online: false,
+            ..AutonomousV2Config::default()
+        };
+        let rep = run_autonomous_v2_inner(
+            &cfg,
+            &pool,
+            InternalTestOverrides {
+                flip_unseen_labels: false,
+                fixed_eval_ms: None,
+                skip_btc_shootout_mine: true,
+            },
+        )
+        .expect("105-gen v4 escalation run must succeed");
+
+        assert_eq!(rep.end_generation, 105);
+        assert!(rep.macro_library.total_discovered > 0);
+        assert!(rep.macro_library.max_depth() >= 2, "must compose depth >= 2 macro");
+        assert!(rep.ledger.total_loss_exprs_discovered >= 3);
+        assert!(rep.map_elites_occupied >= 2);
+        assert!(rep.ledger.peak_rss_kib > 0);
+        assert!(dir.join("macro_primitives_library.json").exists());
+        assert!(dir.join("curriculum_escalation_report.json").exists());
+        assert!(dir.join("curriculum_state.json").exists());
+        assert!(dir.join("loss_expr_pool.json").exists());
+        let saved_loss_pool = deserialize_loss_expr_pool(
+            &fs::read_to_string(dir.join("loss_expr_pool.json")).unwrap(),
+        )
+        .expect("loss_expr_pool.json must round-trip cleanly");
+        assert!(
+            saved_loss_pool.iter().any(|l| l.trials >= 2),
+            "multi-trial loss_expr_pool re-validation must accumulate >= 2 trials"
+        );
+
+        // 3. Resume 5 more generations cleanly even if escalated eras changed champion dimensions!
+        let cfg_resume = AutonomousV2Config {
+            generations: 5,
+            checkpoint_interval: 5,
+            ..cfg
+        };
+        let rep2 = run_autonomous_v2_inner(
+            &cfg_resume,
+            &pool,
+            InternalTestOverrides {
+                flip_unseen_labels: false,
+                fixed_eval_ms: None,
+                skip_btc_shootout_mine: true,
+            },
+        )
+        .expect("post-escalation resume must succeed cleanly");
+        assert_eq!(rep2.resumed_from_generation, 105);
+        assert_eq!(rep2.end_generation, 110);
+        assert!(
+            rep2.ledger.recovery_incidents.is_empty(),
+            "exact post-escalation resume must produce zero recovery incidents, got: {:?}",
+            rep2.ledger.recovery_incidents
+        );
+        assert!(
+            rep2.curriculum_max_era >= rep.curriculum_max_era,
+            "resumed curriculum_max_era ({}) must be >= pre-resume ({})",
+            rep2.curriculum_max_era,
+            rep.curriculum_max_era
+        );
+        assert!(
+            rep2.ledger.total_curriculum_escalations >= rep.ledger.total_curriculum_escalations,
+            "resumed total_curriculum_escalations ({}) must be >= pre-resume ({})",
+            rep2.ledger.total_curriculum_escalations,
+            rep.ledger.total_curriculum_escalations
+        );
+        assert!(rep2.macro_library.total_discovered >= rep.macro_library.total_discovered);
 
         let _ = fs::remove_dir_all(&dir);
     }

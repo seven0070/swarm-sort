@@ -2,7 +2,7 @@
 //!
 //! Pure zero-dependency, 100% safe (`#![forbid(unsafe_code)]`-clean) `std`-only Rust engine
 //! implementing:
-//! 1. Seven bit-exact full 64-round Bitcoin `SHA-256d` mining architectures:
+//! 1. Eight bit-exact full 64-round Bitcoin `SHA-256d` mining architectures:
 //!    - `NaiveFull80Scalar` (full 80-byte double SHA-256 per nonce baseline)
 //!    - `MidstateScalar` (cached Chunk 0 midstate + full Chunk 1 + full 2nd SHA-256)
 //!    - `MidstatePrecomp3EarlyAbort` (Chunk 0 midstate + 3-round Chunk 1 invariant precomputation
@@ -13,6 +13,8 @@
 //!      3-round precomputation + Round-61 early-abort)
 //!    - `MultiThreadSimdLane8Bip320` (`std::thread::scope` multi-core 8-lane SoA with
 //!      disjoint nonce partitioning & BIP-320 version rolling)
+//!    - `MultiThreadSimdLane16Bip320` (`std::thread::scope` multi-core 16-lane dual-accumulator
+//!      SoA with disjoint nonce partitioning & BIP-320 version rolling)
 //!    - `NeuralGuidedHybrid` (trained `NeuralModel` + `NeatGenome` batch ranker paired with
 //!      `MidstatePrecomp3EarlyAbort`, transparently measuring exact neural overhead %)
 //! 2. Real energy & compute efficiency telemetry probing Linux Intel RAPL hardware counters
@@ -33,6 +35,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
+use crate::btc_live_pool::{mine_16lane_bip320_chunk, precomp3_h7_16lanes};
 use crate::btc_mainnet::{
     apply_bip320_version_roll, compact_bits_to_difficulty, estimate_mainnet_block_eta_years,
     expected_hashes_for_bits, format_submitblock_hex, parse_header_from_hex,
@@ -106,6 +109,16 @@ fn compute_per_thread_lanes8(hashes_budget: u64, n_threads: usize) -> u64 {
         .max(t.saturating_mul(512));
     let raw_per = total_target.saturating_add(t.saturating_sub(1)) / t;
     (raw_per.saturating_add(7) / 8).saturating_mul(8)
+}
+
+#[inline]
+fn compute_per_thread_lanes16(hashes_budget: u64, n_threads: usize) -> u64 {
+    let t = n_threads.max(1) as u64;
+    let total_target = hashes_budget
+        .clamp(64, MAX_BENCH_HASHES)
+        .max(t.saturating_mul(512));
+    let raw_per = total_target.saturating_add(t.saturating_sub(1)) / t;
+    (raw_per.saturating_add(15) / 16).saturating_mul(16)
 }
 
 // -----------------------------------------------------------------------------
@@ -1075,7 +1088,7 @@ fn finalize_energy_measurement(
 // Architecture Enum, Configuration, and Benchmarking Types
 // -----------------------------------------------------------------------------
 
-/// The 7 bit-exact full 64-round `SHA-256d` computational mining architectures.
+/// The 8 bit-exact full 64-round `SHA-256d` computational mining architectures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MiningArchKind {
     NaiveFull80Scalar,
@@ -1084,11 +1097,12 @@ pub enum MiningArchKind {
     SimdLane4PrecompEarlyAbort,
     SimdLane8PrecompEarlyAbort,
     MultiThreadSimdLane8Bip320,
+    MultiThreadSimdLane16Bip320,
     NeuralGuidedHybrid,
 }
 
 impl MiningArchKind {
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 8] {
         [
             Self::NaiveFull80Scalar,
             Self::MidstateScalar,
@@ -1096,6 +1110,7 @@ impl MiningArchKind {
             Self::SimdLane4PrecompEarlyAbort,
             Self::SimdLane8PrecompEarlyAbort,
             Self::MultiThreadSimdLane8Bip320,
+            Self::MultiThreadSimdLane16Bip320,
             Self::NeuralGuidedHybrid,
         ]
     }
@@ -1108,6 +1123,7 @@ impl MiningArchKind {
             Self::SimdLane4PrecompEarlyAbort => "SimdLane4PrecompEarlyAbort",
             Self::SimdLane8PrecompEarlyAbort => "SimdLane8PrecompEarlyAbort",
             Self::MultiThreadSimdLane8Bip320 => "MultiThreadSimdLane8Bip320",
+            Self::MultiThreadSimdLane16Bip320 => "MultiThreadSimdLane16Bip320",
             Self::NeuralGuidedHybrid => "NeuralGuidedHybrid",
         }
     }
@@ -1535,7 +1551,8 @@ fn format_benchmark_json(bm: &MiningArchBenchmark, indent: &str) -> String {
 /// 2. Every historical Bitcoin Mainnet block header in `historical_headers` (`#0`, `#170`,
 ///    `#210,000`, `#840,000`), verifying that Round-61 `H7.swap_bytes() <= target_top_u32`
 ///    NEVER rejects a valid mainnet block.
-/// 3. Exact multi-threaded + BIP-320 rolled-version verification when `MultiThreadSimdLane8Bip320`.
+/// 3. Exact multi-threaded + BIP-320 rolled-version verification when `MultiThreadSimdLane8Bip320`
+///    or `MultiThreadSimdLane16Bip320`.
 pub fn verify_engine_bit_exact(
     cfg: &MiningArchConfig,
     template: &BlockHeader,
@@ -1678,6 +1695,52 @@ pub fn verify_engine_bit_exact(
                 return false;
             }
         }
+        MiningArchKind::MultiThreadSimdLane16Bip320 => {
+            let n_threads = cfg.threads.max(1).min(8);
+            let all_ok = AtomicBool::new(true);
+            let per_thread = (verify_nonces.len() + n_threads - 1) / n_threads;
+            thread::scope(|s| {
+                for (tid, slice) in verify_nonces.chunks(per_thread.max(1)).enumerate() {
+                    let ok_ref = &all_ok;
+                    let mut hdr_t = *template;
+                    if cfg.bip320_roll {
+                        hdr_t.version = apply_bip320_version_roll(
+                            hdr_t.version,
+                            BIP320_VERSION_MASK,
+                            (tid as u16).wrapping_mul(0x0137),
+                        );
+                    }
+                    s.spawn(move || {
+                        let pre_t = Chunk1Precomp3::from_header(&hdr_t);
+                        for chunk in slice.chunks(16) {
+                            let mut batch = [0u32; 16];
+                            for (i, &n) in chunk.iter().enumerate() {
+                                batch[i] = n;
+                            }
+                            let h7s = precomp3_h7_16lanes(&pre_t, batch);
+                            for (i, &nonce) in chunk.iter().enumerate() {
+                                let mut h = hdr_t;
+                                h.nonce = nonce;
+                                let ref_hash = h.pow_hash();
+                                let ref_h7 = u32::from_be_bytes([
+                                    ref_hash[28],
+                                    ref_hash[29],
+                                    ref_hash[30],
+                                    ref_hash[31],
+                                ]);
+                                if h7s[i] != ref_h7 {
+                                    ok_ref.store(false, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if !all_ok.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
     }
 
     // 2. Verify zero false negatives on ALL historical Bitcoin Mainnet blocks!
@@ -1725,6 +1788,14 @@ pub fn verify_engine_bit_exact(
                     hist.nonce.wrapping_add(4),
                 ]);
                 h7s[3]
+            }
+            MiningArchKind::MultiThreadSimdLane16Bip320 => {
+                let mut batch = [0u32; 16];
+                for (i, slot) in batch.iter_mut().enumerate() {
+                    *slot = hist.nonce.wrapping_add(i as u32).wrapping_sub(7);
+                }
+                let h7s = precomp3_h7_16lanes(&hp, batch);
+                h7s[7]
             }
         };
         if check_h7 != ref_h7 || check_h7.swap_bytes() > target_top {
@@ -1786,7 +1857,7 @@ fn score_nonce_neural_hybrid(
 }
 
 // -----------------------------------------------------------------------------
-// Real Timed Throughput Benchmarking Across All 7 Architectures
+// Real Timed Throughput Benchmarking Across All 8 Architectures
 // -----------------------------------------------------------------------------
 
 /// Benchmarks a single [`MiningArchConfig`] over a real full 64-round `SHA-256d` workload,
@@ -1970,6 +2041,7 @@ pub fn benchmark_mining_architecture(
             let xor_acc = AtomicU64::new(0);
             let bip320 = cfg.bip320_roll;
 
+            let thread_stride = u32::MAX / (n_threads as u32).max(1);
             thread::scope(|s| {
                 for tid in 0..n_threads {
                     let total_done_ref = &total_done;
@@ -1983,7 +2055,7 @@ pub fn benchmark_mining_architecture(
                             (tid as u16).wrapping_add(1),
                         );
                     }
-                    let t_base = base_nonce.wrapping_add((tid as u32).wrapping_mul(0x1000_0000));
+                    let t_base = base_nonce.wrapping_add((tid as u32).wrapping_mul(thread_stride));
                     s.spawn(move || {
                         let pre = Chunk1Precomp3::from_header(&hdr_t);
                         let mut local_xor = 0u32;
@@ -2049,6 +2121,82 @@ pub fn benchmark_mining_architecture(
             hits = total_hits.load(Ordering::Relaxed);
             checksum = xor_acc.load(Ordering::Relaxed) as u32;
         }
+        MiningArchKind::MultiThreadSimdLane16Bip320 => {
+            let n_threads = cfg.threads.max(1);
+            let per_thread = compute_per_thread_lanes16(hashes_budget, n_threads);
+            let total_done = AtomicU64::new(0);
+            let total_hits = AtomicU64::new(0);
+            let xor_acc = AtomicU64::new(0);
+            let never_stale = AtomicBool::new(false);
+            let bip320 = cfg.bip320_roll;
+
+            let thread_stride = u32::MAX / (n_threads as u32).max(1);
+            thread::scope(|s| {
+                for tid in 0..n_threads {
+                    let total_done_ref = &total_done;
+                    let total_hits_ref = &total_hits;
+                    let xor_acc_ref = &xor_acc;
+                    let stale_ref = &never_stale;
+                    let mut hdr_t = *template;
+                    if bip320 {
+                        hdr_t.version = apply_bip320_version_roll(
+                            hdr_t.version,
+                            BIP320_VERSION_MASK,
+                            (tid as u16).wrapping_add(1),
+                        );
+                    }
+                    let t_base = base_nonce.wrapping_add((tid as u32).wrapping_mul(thread_stride));
+                    s.spawn(move || {
+                        if matches!(stride, StrideMode::Sequential) {
+                            let res = mine_16lane_bip320_chunk(
+                                &hdr_t,
+                                t_base,
+                                per_thread,
+                                &target_be,
+                                Some(&target_be),
+                                stale_ref,
+                            );
+                            total_done_ref.fetch_add(res.hashes_done, Ordering::Relaxed);
+                            total_hits_ref
+                                .fetch_add(res.candidates.len() as u64, Ordering::Relaxed);
+                            xor_acc_ref.fetch_xor(res.checksum as u64, Ordering::Relaxed);
+                        } else {
+                            let pre = Chunk1Precomp3::from_header(&hdr_t);
+                            let mut local_xor = 0u32;
+                            let mut local_hits = 0u64;
+                            let mut step = 0u64;
+                            while step < per_thread {
+                                let mut nonces = [0u32; 16];
+                                for lane in 0..16 {
+                                    nonces[lane] = stride.next_nonce(
+                                        t_base,
+                                        (step + lane as u64) as u32,
+                                        anchor,
+                                    );
+                                }
+                                let h7s = precomp3_h7_16lanes(&pre, nonces);
+                                for lane in 0..16 {
+                                    local_xor ^= h7s[lane];
+                                    if h7s[lane].swap_bytes() <= target_top {
+                                        hdr_t.nonce = nonces[lane];
+                                        if hash_meets_target_be(&hdr_t.pow_hash(), &target_be) {
+                                            local_hits += 1;
+                                        }
+                                    }
+                                }
+                                step += 16;
+                            }
+                            total_done_ref.fetch_add(per_thread, Ordering::Relaxed);
+                            total_hits_ref.fetch_add(local_hits, Ordering::Relaxed);
+                            xor_acc_ref.fetch_xor(local_xor as u64, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            actual_hashes = total_done.load(Ordering::Relaxed);
+            hits = total_hits.load(Ordering::Relaxed);
+            checksum = xor_acc.load(Ordering::Relaxed) as u32;
+        }
         MiningArchKind::NeuralGuidedHybrid => {
             let pre = Chunk1Precomp3::from_header(template);
             let batch_sz = cfg.batch_size.clamp(8, 128);
@@ -2107,7 +2255,8 @@ pub fn benchmark_mining_architecture(
     let snap_end = take_energy_snapshot();
 
     let active_threads = match cfg.kind {
-        MiningArchKind::MultiThreadSimdLane8Bip320 => cfg.threads.max(1),
+        MiningArchKind::MultiThreadSimdLane8Bip320
+        | MiningArchKind::MultiThreadSimdLane16Bip320 => cfg.threads.max(1),
         _ => 1,
     };
     let energy = finalize_energy_measurement(snap_start, snap_end, elapsed_ms, actual_hashes, active_threads);
@@ -2163,6 +2312,7 @@ fn mine_stratum_job_with_config(
             let winner_slot: Mutex<Option<(BlockHeader, u64)>> = Mutex::new(None);
             let bip320 = cfg.bip320_roll;
 
+            let thread_stride = u32::MAX / (n_threads as u32).max(1);
             thread::scope(|s| {
                 for tid in 0..n_threads {
                     let found_ref = &found;
@@ -2172,7 +2322,7 @@ fn mine_stratum_job_with_config(
                     let vroll = if bip320 { tid as u16 } else { 0u16 };
                     let mut hdr_t = job.build_header(en2, 0, vroll, 0);
                     let pre = Chunk1Precomp3::from_header(&hdr_t);
-                    let t_base = start_nonce.wrapping_add((tid as u32).wrapping_mul(0x0400_0000));
+                    let t_base = start_nonce.wrapping_add((tid as u32).wrapping_mul(thread_stride));
 
                     s.spawn(move || {
                         let mut step = 0u64;
@@ -2234,6 +2384,100 @@ fn mine_stratum_job_with_config(
                 .ok()
                 .flatten()
                 .expect("multi-threaded mining loop must locate a valid nonce");
+            MinedOutcome {
+                header,
+                extra_nonce2,
+                hashes: total_hashes.load(Ordering::Relaxed).max(1),
+                elapsed_ms,
+            }
+        }
+        MiningArchKind::MultiThreadSimdLane16Bip320 => {
+            let n_threads = cfg.threads.max(1);
+            let found = AtomicBool::new(false);
+            let total_hashes = AtomicU64::new(0);
+            let winner_slot: Mutex<Option<(BlockHeader, u64)>> = Mutex::new(None);
+            let bip320 = cfg.bip320_roll;
+            let thread_stride = u32::MAX / (n_threads as u32).max(1);
+
+            thread::scope(|s| {
+                for tid in 0..n_threads {
+                    let found_ref = &found;
+                    let hashes_ref = &total_hashes;
+                    let slot_ref = &winner_slot;
+                    let en2 = if bip320 { 0u64 } else { tid as u64 };
+                    let vroll = if bip320 { tid as u16 } else { 0u16 };
+                    let mut hdr_t = job.build_header(en2, 0, vroll, 0);
+                    let pre = Chunk1Precomp3::from_header(&hdr_t);
+                    let t_base = start_nonce.wrapping_add((tid as u32).wrapping_mul(thread_stride));
+
+                    s.spawn(move || {
+                        let mut step = 0u64;
+                        let mut local_hashes = 0u64;
+                        while !found_ref.load(Ordering::Relaxed) {
+                            let nonces = if matches!(stride, StrideMode::Sequential) {
+                                let b = t_base.wrapping_add(step as u32);
+                                [
+                                    b,
+                                    b.wrapping_add(1),
+                                    b.wrapping_add(2),
+                                    b.wrapping_add(3),
+                                    b.wrapping_add(4),
+                                    b.wrapping_add(5),
+                                    b.wrapping_add(6),
+                                    b.wrapping_add(7),
+                                    b.wrapping_add(8),
+                                    b.wrapping_add(9),
+                                    b.wrapping_add(10),
+                                    b.wrapping_add(11),
+                                    b.wrapping_add(12),
+                                    b.wrapping_add(13),
+                                    b.wrapping_add(14),
+                                    b.wrapping_add(15),
+                                ]
+                            } else {
+                                let mut arr = [0u32; 16];
+                                for lane in 0..16 {
+                                    arr[lane] = stride.next_nonce(
+                                        t_base,
+                                        (step + lane as u64) as u32,
+                                        anchor,
+                                    );
+                                }
+                                arr
+                            };
+                            let h7s = precomp3_h7_16lanes(&pre, nonces);
+                            for lane in 0..16 {
+                                local_hashes += 1;
+                                if h7s[lane].swap_bytes() <= target_top {
+                                    let full = pre.midstate_full_sha256d(nonces[lane]);
+                                    if BlockHeader::leading_zero_bits_display(&full)
+                                        >= difficulty_bits
+                                        && hash_meets_target_be(&full, &target_be)
+                                    {
+                                        hdr_t.nonce = nonces[lane];
+                                        if !found_ref.swap(true, Ordering::AcqRel) {
+                                            if let Ok(mut guard) = slot_ref.lock() {
+                                                *guard = Some((hdr_t, en2));
+                                            }
+                                        }
+                                        hashes_ref.fetch_add(local_hashes, Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                            step += 16;
+                        }
+                        hashes_ref.fetch_add(local_hashes, Ordering::Relaxed);
+                    });
+                }
+            });
+
+            let elapsed_ms = t0.elapsed().as_secs_f64().max(1e-9) * 1000.0;
+            let (header, extra_nonce2) = winner_slot
+                .into_inner()
+                .ok()
+                .flatten()
+                .expect("multi-threaded 16-lane mining loop must locate a valid nonce");
             MinedOutcome {
                 header,
                 extra_nonce2,
@@ -2473,6 +2717,16 @@ fn canonical_baseline_configs(threads: usize) -> Vec<MiningArchConfig> {
         },
         MiningArchConfig {
             id: 6,
+            name: format!("baseline_mt{t}_simd_lane16_bip320"),
+            kind: MiningArchKind::MultiThreadSimdLane16Bip320,
+            stride_mode: StrideMode::Sequential,
+            batch_size: 16 * t,
+            threads: t,
+            bip320_roll: true,
+            neural_filter_ratio: 1.0,
+        },
+        MiningArchConfig {
+            id: 7,
             name: "baseline_neural_guided_hybrid".to_string(),
             kind: MiningArchKind::NeuralGuidedHybrid,
             stride_mode: StrideMode::GoldenRatioStride,
@@ -2503,13 +2757,18 @@ fn mutate_arch_config(
             format!("stride->{:?}", new_stride)
         }
         1 => {
-            // Mutate thread count & multi-thread SIMD engine
+            // Mutate thread count & multi-thread SIMD engine (8-lane or 16-lane)
             let choices = [1, max_threads.max(1), (max_threads * 2).min(8).max(1)];
             let new_t = choices[rng.usize_range(choices.len())];
             child.threads = new_t;
             if new_t > 1 {
-                child.kind = MiningArchKind::MultiThreadSimdLane8Bip320;
-                child.batch_size = 8 * new_t;
+                if rng.next_f64() < 0.55 {
+                    child.kind = MiningArchKind::MultiThreadSimdLane16Bip320;
+                    child.batch_size = 16 * new_t;
+                } else {
+                    child.kind = MiningArchKind::MultiThreadSimdLane8Bip320;
+                    child.batch_size = 8 * new_t;
+                }
             } else {
                 child.kind = if rng.next_f64() < 0.5 {
                     MiningArchKind::SimdLane8PrecompEarlyAbort
@@ -2525,26 +2784,45 @@ fn mutate_arch_config(
             format!("threads->{new_t},kind->{}", child.kind.name())
         }
         2 => {
-            // Toggle BIP-320 version rolling on multi-thread SIMD
-            child.kind = MiningArchKind::MultiThreadSimdLane8Bip320;
+            // Toggle BIP-320 version rolling on multi-thread SIMD (8-lane or 16-lane)
+            child.kind = if rng.next_f64() < 0.55 {
+                MiningArchKind::MultiThreadSimdLane16Bip320
+            } else {
+                MiningArchKind::MultiThreadSimdLane8Bip320
+            };
             child.threads = max_threads.max(1);
             child.bip320_roll = !child.bip320_roll;
-            child.batch_size = 8 * child.threads;
-            format!("bip320_roll->{}", child.bip320_roll)
+            child.batch_size = if matches!(child.kind, MiningArchKind::MultiThreadSimdLane16Bip320) {
+                16 * child.threads
+            } else {
+                8 * child.threads
+            };
+            format!("kind->{},bip320_roll->{}", child.kind.name(), child.bip320_roll)
         }
         3 => {
-            // Switch between Lane4 / Lane8 / MultiThreadLane8 keeping fast sequential or Weyl stride
+            // Switch between Lane4 / Lane8 / MultiThreadLane8 / MultiThreadLane16 keeping fast stride
             let fast_kinds = [
                 MiningArchKind::SimdLane4PrecompEarlyAbort,
                 MiningArchKind::SimdLane8PrecompEarlyAbort,
                 MiningArchKind::MultiThreadSimdLane8Bip320,
+                MiningArchKind::MultiThreadSimdLane16Bip320,
             ];
             let k = fast_kinds[rng.usize_range(fast_kinds.len())];
             child.kind = k;
-            child.threads = if matches!(k, MiningArchKind::MultiThreadSimdLane8Bip320) {
+            child.threads = if matches!(
+                k,
+                MiningArchKind::MultiThreadSimdLane8Bip320
+                    | MiningArchKind::MultiThreadSimdLane16Bip320
+            ) {
                 max_threads.max(1)
             } else {
                 1
+            };
+            child.batch_size = match k {
+                MiningArchKind::MultiThreadSimdLane16Bip320 => 16 * child.threads,
+                MiningArchKind::MultiThreadSimdLane8Bip320 => 8 * child.threads,
+                MiningArchKind::SimdLane8PrecompEarlyAbort => 8,
+                _ => 4,
             };
             child.stride_mode = if rng.next_f64() < 0.65 {
                 StrideMode::Sequential
@@ -2626,7 +2904,7 @@ pub fn evolve_btc_mining_architectures_with_models(
     let model_ref = neural_model.unwrap_or_else(|| &owned_models.as_ref().unwrap().0);
     let genome_ref = neat_genome.unwrap_or_else(|| &owned_models.as_ref().unwrap().1);
 
-    // 3. Evaluate & verify all 7 canonical baseline architectures
+    // 3. Evaluate & verify all 8 canonical baseline architectures
     let baselines_cfg = canonical_baseline_configs(threads);
     let mut baseline_benchmarks: Vec<MiningArchBenchmark> = Vec::with_capacity(baselines_cfg.len());
     let mut all_engines_bit_exact = true;
@@ -2834,7 +3112,7 @@ pub fn evolve_btc_mining_architectures_with_models(
     let cryptographic_limitations = format!(
         "HONEST CRYPTOGRAPHIC REALITY: Full 64-round Bitcoin SHA-256d preimage resistance holds unconditionally. \
          Evolutionary optimization accelerates real throughput ({:.2}x over naive scalar via Chunk 0 midstate, \
-         3-round Chunk 1 invariant precomputation, Round-61 H7 early-abort, safe Rust 8-lane SoA SIMD, \
+         3-round Chunk 1 invariant precomputation, Round-61 H7 early-abort, safe Rust 8-lane/16-lane SoA SIMD, \
          multi-threading, and BIP-320 version rolling), reaching {:.2} MH/s on this CPU. \
          However, at Bitcoin Mainnet Block #840,000 difficulty ({:.2e}, E[hashes]={:.3e}), solo-mining one \
          mainnet block at {:.2} MH/s still requires an expected {:.3e} years (compared to modern 200+ TH/s ASICs). \
@@ -2880,7 +3158,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_crypto_engines_match_pow_hash_bit_for_bit_with_zero_false_negatives() {
+    fn all_seven_crypto_engines_match_pow_hash_bit_for_bit_with_zero_false_negatives() {
         let historical_headers: Vec<BlockHeader> = MAINNET_HISTORICAL_BLOCKS
             .iter()
             .map(|v| parse_header_from_hex(v.header_hex).expect("canonical mainnet hex"))
@@ -2929,9 +3207,17 @@ mod tests {
                 name: kind.name().to_string(),
                 kind,
                 stride_mode: StrideMode::Sequential,
-                batch_size: 8,
+                batch_size: if matches!(kind, MiningArchKind::MultiThreadSimdLane16Bip320) {
+                    16
+                } else {
+                    8
+                },
                 threads: 2,
-                bip320_roll: matches!(kind, MiningArchKind::MultiThreadSimdLane8Bip320),
+                bip320_roll: matches!(
+                    kind,
+                    MiningArchKind::MultiThreadSimdLane8Bip320
+                        | MiningArchKind::MultiThreadSimdLane16Bip320
+                ),
                 neural_filter_ratio: 0.25,
             };
             assert!(
@@ -2941,7 +3227,7 @@ mod tests {
             );
         }
 
-        // Explicitly confirm byte-for-byte H7 equality between scalar, Lane4, Lane8, and pow_hash
+        // Explicitly confirm byte-for-byte H7 equality between scalar, Lane4, Lane8, Lane16, and pow_hash
         for &n in &nonces[..16] {
             let mut h = template;
             h.nonce = n;
@@ -2951,6 +3237,7 @@ mod tests {
             assert_eq!(pre.precomp3_h7_scalar(n), exact_h7);
             assert_eq!(pre.precomp3_h7_lanes::<4>([n, n, n, n])[0], exact_h7);
             assert_eq!(pre.precomp3_h7_lanes::<8>([n; 8])[7], exact_h7);
+            assert_eq!(precomp3_h7_16lanes(&pre, [n; 16])[15], exact_h7);
         }
     }
 
@@ -3030,7 +3317,7 @@ mod tests {
         assert!(report.mainnet_verification.all_verified);
         assert_eq!(report.mainnet_verification.verified_count, 4);
         assert!(report.all_engines_bit_exact);
-        assert_eq!(report.baseline_benchmarks.len(), 7);
+        assert_eq!(report.baseline_benchmarks.len(), 8);
         assert_eq!(report.evolved_benchmarks.len(), iters);
         assert_eq!(report.mined_blocks.len(), 2);
 
@@ -3099,9 +3386,11 @@ mod tests {
         let lane4_max = align_lane_count(u64::MAX, 4);
         let lane8_max = align_lane_count(u64::MAX, 8);
         let per_t_max = compute_per_thread_lanes8(u64::MAX, 8);
+        let per_t16_max = compute_per_thread_lanes16(u64::MAX, 8);
         assert!(lane4_max >= MAX_BENCH_HASHES && lane4_max % 4 == 0);
         assert!(lane8_max >= MAX_BENCH_HASHES && lane8_max % 8 == 0);
         assert!(per_t_max > 0 && per_t_max % 8 == 0);
+        assert!(per_t16_max > 0 && per_t16_max % 16 == 0);
 
         // Verify zero/underflow inputs clamp cleanly inside evolve_btc_mining_architectures
         let rep = evolve_btc_mining_architectures(&BtcArchEvolveConfig {
@@ -3117,5 +3406,35 @@ mod tests {
         assert_eq!(rep.config.threads, 1);
         assert_eq!(rep.mined_blocks.len(), 1);
         assert!(rep.all_engines_bit_exact);
+    }
+
+    #[test]
+    fn mt_simd_lane16_bip320_mines_regtest_block_with_disjoint_stride_and_early_exit() {
+        let bits10 = compact_bits_for_leading_zeros(10);
+        let job = StratumJob::from_template(840_099, bits10, 2026);
+        let cfg = MiningArchConfig {
+            id: 99,
+            name: "test_mt_lane16_bip320".to_string(),
+            kind: MiningArchKind::MultiThreadSimdLane16Bip320,
+            stride_mode: StrideMode::Sequential,
+            batch_size: 64,
+            threads: 4,
+            bip320_roll: true,
+            neural_filter_ratio: 1.0,
+        };
+        let out = mine_stratum_job_with_config(&job, &cfg, 10, 0x1234_5678);
+        let h = out.header.pow_hash();
+        assert!(out.header.meets_compact_target());
+        assert!(BlockHeader::leading_zero_bits_display(&h) >= 10);
+        assert!(out.hashes >= 1);
+
+        // Verify thread_stride = u32::MAX / n_threads produces strictly disjoint starts even at 32 threads
+        let n_threads = 32usize;
+        let stride = u32::MAX / (n_threads as u32);
+        let mut bases = std::collections::HashSet::new();
+        for tid in 0..n_threads {
+            assert!(bases.insert(0x1234_5678u32.wrapping_add((tid as u32).wrapping_mul(stride))));
+        }
+        assert_eq!(bases.len(), n_threads);
     }
 }
