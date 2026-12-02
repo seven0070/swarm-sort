@@ -1,6 +1,47 @@
-# `swarm-sort` (v2.0.0 — Production Autonomous Recursive Swarm & Pure-Rust AI Model-Building System)
+# `swarm-sort` (v4.0.0 — Open-Ended Recursively Self-Improving AI & Live Bitcoin Mainnet System)
 
-A 100% zero-dependency, `#![forbid(unsafe_code)]` pure-Rust (`std`-only) **Production Autonomous Recursive AI Model-Building System** capable of sustained hundreds-to-thousands-of-generations evolution, zero-hardcoding procedural problem solving & arbitrary CSV ingestion, symbolic learning-algorithm discovery, dynamic evolutionary operator synthesis, cryptographic SHA-256 checkpointing & chaos failure recovery, Pareto compute/memory optimization, blind unseen transfer benchmarking, and **100% local Bitcoin Mainnet-compatible full 64-round `SHA-256d` computational architecture evolution** — alongside **GroMo**, **NEAT**, **Avalanche EWC+Replay**, **ShinkaEvolve**, **Platonic representation alignment**, **weight-tied looped reasoning**, and the **Kaggle Cloud GPU Bridge**.
+A 100% zero-dependency, `#![forbid(unsafe_code)]` pure-Rust (`std`-only) **Open-Ended Recursively Self-Improving AI Model-Building & Live Bitcoin Mainnet System** combining DreamCoder-style hierarchical macro-primitive invention, evolved differentiable losses & gated residual blocks, live `rustc -O -D warnings` compiled-kernel binary execution, cryptographically chained version-controlled engine self-modification with automatic SHA-256 rollback (`EnginePatchVcs`), 6-domain unfamiliar continual learning (`Graph -> Chaos -> CellularAutomaton -> DynamicalControl -> ProtocolAnomaly -> Radial`), statistically powered 24-task blind unseen generalization (with exact gradient-step parity, exact integer-DP Wilcoxon signed-rank tests, closed-loop RK2 physics control rollouts, and 6 unseen continuous nonlinear ODE regression systems), stagnation-breaking open-ended multi-era curriculum escalation (empirically verified across **10,000 continuous neural-training generations** with 3-file live SHA-256 chaos recovery and **100,000 continuous core-evolution endurance generations** with flat OS `VmRSS`), and **100% local Operational Live Bitcoin Mainnet Mining** (live Stratum v1 pool connectivity with BIP-320 version-rolling & concurrent `clean_jobs=true` stale-work swaps, real BIP-141/144 raw mempool SegWit block assembly, 16-lane dual-accumulator safe-Rust SIMD `SHA-256d`, real Linux power-sensor auditing, and local OpenSSL AVX2 baseline comparison).
+
+## What `v4.0.0` Adds
+
+1. **Hierarchical Primitive Discovery, Live Compiled-Kernel Execution & Version-Controlled Auto-Rollback (`src/primitive_discovery.rs`, hardened `src/self_modify.rs`)**
+   - **Dead-Code Elimination & Non-Myopic Policy Sanitization**: `eliminate_dead_code` (bit-exact IEEE-754 parity) and `sanitize_selection_policy` prevent degenerate dead-register `mean_gain`-only collapse.
+   - **DreamCoder-Style Hierarchical `MacroPrimitiveLibrary`**: mines connected 2..=5 op sub-DAGs into depth-1 macros, composes depth `2..=4` higher-order macros, and synthesizes composed `ExprProgram`s with protected depth-1 slot floors.
+   - **4th Open-Ended Primitive Family**: `EvolvedLossExpr` (sign-safe differentiable loss/gradient-shaping equations with exact analytical backprop for MLP/MoE/Conv1D) and `EvolvedLayerBlock` / `EvolvedGatedNet`.
+   - **Live `CompiledKernelRunner`**: strict TCB separation (`rustc --crate-type lib -O -D warnings` + trusted `#![forbid(unsafe_code)]` binary driver speaking framed little-endian IEEE-754 stdin/stdout inside `env_clear()` with binary SHA-256 verification and `0.0e0` bit-exact parity).
+   - **Version-Controlled Engine Self-Modification (`EnginePatchVcs`)**: real LCS unified diffs, cryptographic `commit_chain_sha256` hash chain, 4 independent gates (hardened static security audit blocking char/string literals, all `!` macro invocations, `use{...}` brace-import aliases, and standalone `std`/`core`/`alloc` tokens; isolated `rustc -O -D warnings` compile; 128-bit per-invocation nonced single-line parity verification; real measured `inner_val` regression gate), >512-commit archive compaction, atomic promotion, and automatic SHA-256-verified rollback.
+2. **6 Unfamiliar Domains & Statistically Powered 24-Task Blind Unseen Suite (`src/unfamiliar_domains.rs`)**
+   - Adds 4 non-mathematical-classification unfamiliar domains (zero external AI models, zero task-specific hardcoding): **`CellularAutomatonReasoning`** (elementary 1D CA Rules 30/54/90/110/150/184), **`DynamicalControlPolicy`** (2D RK2 damped inverted-pendulum/cart-stabilizer with real closed-loop physics rollouts), **`NonlinearSystemRegression`** (continuous ODE system identification: Lotka-Volterra, Damped Duffing, Van der Pol, Chemical Kinetics, evaluated by RMSE & $R^2$), and **`ProtocolAnomalyStream`** (byte-stream/telemetry burst/entropy/framing anomaly detection).
+   - **6-Domain Continual Learning (`Graph -> Chaos -> CA -> Control -> Anomaly -> Radial`)**: Naive vs. Universal Empirical-Fisher EWC + Balanced Multi-Class Replay.
+   - **24-Task Compute-Matched Blind Unseen Suite**: exact gradient-step parity (unconditionally billing every GroMo bottleneck pass and actual training step), equal 2-hidden-layer baseline capacity, exact paired Student-$t$, exact integer-DP Wilcoxon signed-rank test ($m \le 25$), Cohen's $d$, 95% bootstrap CI, and bit-for-bit zero-leakage invariance proofs.
+3. **Stagnation-Breaking Open-Ended Auto-Curriculum & 10,000 / 100,000-Generation Sustained Evolution (`src/sustained_evo.rs`, `endurance-100k`)**
+   - **`OpenEndedCurriculumManager` & `StagnationResolver`**: retires saturated/stagnant curriculum slots into an $O(1)$-bounded Long-Term Retention Bank (`<= 8` slots) and escalates across unfamiliar domains & higher dimensions (`curriculum_state.json` SHA-256-tracked for exact cross-process crash recovery), paired with per-species `MapElitesGrid`s and real OS `/proc/self/status` `VmRSS`/`VmHWM` telemetry.
+   - **`swarm-sort endurance-100k`**: verifies 100,000 continuous core-evolution generations across 40 shifting optimization regimes with flat OS `VmRSS` and zero NaN/Inf errors.
+4. **Operational Live Stratum v1 Pool Mining, Real BIP-141 SegWit Assembly & 16-Lane SIMD (`src/btc_live_pool.rs`, `btc-pool`)**
+   - **Live Stratum v1 Pool Client (`run_live_stratum_mining_session`)**: real TCP connectivity (verified live against `public-pool.io:21496`), BIP-320 `mining.configure`, exact negotiated `extranonce2_size` (`1..=32`), method-first message dispatch, dedicated background reader thread with atomic `clean_epoch` stale-work swaps on `clean_jobs=true` and `set_version_mask`, live share submission, and strict resolved-IP live-vs-local segregation.
+   - **Real BIP-141/144 Raw Mempool SegWit Block Assembly**: fetches real serialized live mainnet mempool transactions, validates BIP-144 (rejecting superfluous empty witnesses, duplicates, null-prevouts, and `> MAX_MONEY`), sums real fees into BIP-34+BIP-141 coinbase with exact witness commitment, and builds full multi-tx consensus blocks.
+   - **16-Lane Dual-Accumulator Safe-Rust SIMD `SHA-256d`** (`MultiThreadSimdLane16Bip320`, 8th engine in `btc_arch_evolve`), real local OpenSSL AVX2 assembly baseline comparison, strictly segregated loopback Stratum+RPC verification, and **100% honest Linux hardware power sensor auditing** (`measured_watts = None` whenever KVM/container lacks RAPL/hwmon/discharging battery sensors).
+
+## What `v3.0.0` Adds
+
+1. **Open-Ended Symbolic Expression-VM Engine Evolution (`src/expr_vm.rs`)**
+   - Breaks out of closed predefined enums by evolving arbitrary acyclic register-VM mathematical DAGs (`1..=24` SSA instructions over 19 finite, zero-division-safe ops) for three engine-level artifacts:
+     - **`EvolvedUpdateRule`**: open-ended neural optimizer equations over 8 inputs (`g, m, v, w, lr, step_frac, grad_norm, param_norm -> delta_w`), head-to-head benchmarked vs. `baseline_adam` strictly on `inner_val`.
+     - **`EvolvedActivationExpr` & `EvolvedActivationNet`**: open-ended differentiable 1D activations `f(x)` trained with exact analytical backpropagation in a 2-hidden-layer MLP against a matched-size standard `Tanh` network strictly on `inner_val`.
+     - **`EngineSelectionExpr`**: self-improving evolutionary operator selection policy (`win_rate, mean_gain, trials_norm, log_total, cost_ratio, recency -> priority`), evaluated against UCB1 on live past `inner_val` operator outcomes and used **LIVE** inside the Experiment Arena to close the engine-level recursive loop.
+   - Persists `expr_engine_archive.json` inside `--state-dir` under full SHA-256 checkpointing & chaos recovery with strict zero-leakage guarantees.
+2. **Sandboxed `rustc` Code Synthesis, Security Audit & Atomic Rollback (`src/self_modify.rs`)**
+   - Emits standalone `#![forbid(unsafe_code)]` pure-Rust source code for the top discovered optimizer equation, differentiable activation, and engine selection policy.
+   - Enforces a strict static security boundary gate (blocking `std::process`, `std::net`, `std::fs`, `std::env`, `std::ffi`, `asm!`, `unsafe`, `extern`, `include_str!`, etc.) before compiling via `rustc --edition 2021 -O -D warnings`.
+   - Executes the compiled verification binary inside an `env_clear()` sandbox to independently verify bit-exact parity (`max_abs_diff < 1e-9`) and measure native compiled-vs-VM speedup, promoting verified modules into `<state_dir>/verified_modules/` and `synthesized_modules_registry.json` (also SHA-256 checkpoint-tracked), or rolling back atomically on any failure. Disable optionally with `--no-self-modify`.
+3. **4-Domain Unfamiliar Cross-Domain Continual Learning & Strict Compute-Matched 8-Task Blind Unseen Transfer (`src/continual_general.rs`)**
+   - Introduces two genuinely unfamiliar zero-leakage `16D -> 4C` domains: **`GraphNeighborhoodTopology`** (random vertex-permuted 4×4 weighted adjacency graphs: `star_hub`, `cycle_ring`, `bipartite_split`, `dense_clique`) and **`ChaoticDynamicalSystem`** (16-step nonlinear trajectories: `logistic_periodic`, `logistic_chaotic`, `henon_attractor`, `damped_oscillator`).
+   - Benchmarks **Naive Continual** vs. **Universal Empirical-Fisher EWC + Multi-Class Balanced Reservoir Replay** across 4 distinct domains (`Graph -> Chaos -> Temporal -> Radial`) and exports `general_continual_report.json`.
+   - Runs a strict 3-way **8-Task Blind Unseen Suite** (`SingleShotStatic` vs. `ComputeMatchedBaseline` Best-of-5 at **exact gradient-step parity** vs. `EvolvedV3System` combining `AlgorithmLibrary`, `EvolvedUpdateRule`, `EvolvedActivationNet`, and `OperatorLibrary`), exporting exact paired Student-t two-tailed `p`-values to `compute_matched_blind_report.json`.
+4. **Live Bitcoin Mainnet Mining Integration, Wallet Payout Decoders & Statistical Hypothesis Testing (`btc-mainnet`, `src/btc_mainnet_live.rs`)**
+   - Pure-Rust BIP-173 Bech32 (`P2WPKH`, `P2WSH`), BIP-350 Bech32m (`P2TR` Taproot), and Base58Check (`P2PKH`, `P2SH`) address-to-`scriptPubKey` decoders (`--btc-wallet`), exact Bitcoin Core halving subsidy schedule, and full serialized block hex encoding for `submitblock`.
+   - Supports three live Mainnet block-template acquisition paths: **Bitcoin Core JSON-RPC** (`--btc-rpc-url`/`--btc-rpc-user`/`--btc-rpc-pass` via `curl --config -` stdin), **Stratum v1 TCP** (`--stratum-url`/`--stratum-user`/`--stratum-pass`), and **Live Mainnet Public Tip + Mempool** (`blockstream.info` with `mempool.space` fallback and transparent `--offline` anchor to verified Mainnet Block `#840,000`).
+   - Executes real multi-threaded full 64-round `SHA-256d` mining (rolling `nonce`, `extraNonce2`, and BIP-320 `nVersion`) with honest target verification, `N * 2^-k` share bucket telemetry, 6-strategy statistical hypothesis testing (exact two-proportion `z`-test via `erfc` and Chi-squared geometric leading-zero goodness-of-fit against sequential brute-force), energy telemetry (`nJ/H`, `J/MH`, `kH/J`), AI inference overhead %, and a CPU/GPU/ASIC hardware comparison table — exported to `btc_live_mainnet_report.json` and `btc_live_mainnet_report.md` (strictly local-only, guarded from Kaggle).
 
 ## What `v2.0.0` Adds
 
@@ -78,17 +119,31 @@ A 100% zero-dependency, `#![forbid(unsafe_code)]` pure-Rust (`std`-only) **Produ
 ## Quick Start
 
 ```bash
-# Run all unit & integration tests (v2.0.0 production autonomous engine, chaos recovery, zero-leakage, algorithm/operator synthesis, mainnet SHA-256d shootout + all v0.6-v1.0 suites)
-cargo test
+# Run all 170 unit & integration tests (plus optional live mainnet test via `-- --ignored`)
+RUSTFLAGS="-D warnings" cargo test --release --no-run && cargo test --release --lib
+RUSTFLAGS="-D warnings -C target-cpu=native" cargo build --release
 
-# 0. Run v2.0.0 Production Autonomous Recursive Swarm (hundreds/thousands of generations, SHA-256 checkpoints, blind transfer & full 64-round BTC shootout!)
-cargo run --release -- evolve --generations 100 --difficulty-bits 16 --blocks 2 --offline --state-dir out/autonomous_v2
-# Resume seamlessly across separate runs (with automatic SHA-256 corruption detection & chaos recovery) or attach any custom CSV:
-cargo run --release -- evolve --generations 100 --dataset path/to/your_data.csv --budget-ms 50 --offline --state-dir out/autonomous_v2
-# Run standalone Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout (100% safe Rust, zero unsafe):
+# 0. Run v4.0.0 Open-Ended Recursively Self-Improving Swarm (Hierarchical Macros, VCS Auto-Rollback, 6-Domain CL, 24-Task Blind+ODE+Control & Live BTC Mainnet!)
+./target/release/swarm-sort evolve --gens 1000 --budget-ms 20 --state-dir out/autonomous_v4 --btc-wallet bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 --verbose
+# Resume seamlessly across separate runs (with automatic SHA-256 corruption detection & chaos recovery), offline mode, or attach any custom CSV:
+./target/release/swarm-sort evolve --gens 1000 --dataset path/to/your_data.csv --budget-ms 20 --offline --state-dir out/autonomous_v4
+
+# 0a. Run 100,000-Generation Core Endurance & OS VmRSS Stability Benchmark:
+./target/release/swarm-sort endurance-100k --gens 100000 --out out/endurance_100k --seed 42 --verbose
+
+# 0b. Run Operational Live Stratum v1 Mainnet Pool Mining, Real BIP-141 SegWit Assembly, OpenSSL Baseline & Loopback RPC+Stratum Verification:
+./target/release/swarm-sort btc-pool --stratum-url public-pool.io:21496 --stratum-secs 30 --suggest-diff 0.01 --btc-wallet bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 --out out/btc_live_pool
+
+# 0c. Run standalone Live Bitcoin Mainnet Mining & 6-Strategy Statistical Hypothesis Test (100% local, safe Rust, zero unsafe):
+./target/release/swarm-sort btc-mainnet --hashes 5000000 --stat-hashes 262144 --btc-wallet bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 --out-dir out/btc_mainnet
+# Connect directly to your own Bitcoin Core node or Stratum v1 pool (prefer BTC_RPC_PASS / STRATUM_PASS env vars over argv):
+# BTC_RPC_PASS=<secret> ./target/release/swarm-sort btc-mainnet --btc-rpc-url http://127.0.0.1:8332 --btc-rpc-user rpcuser --btc-wallet <YOUR_ADDR>
+# STRATUM_PASS=x ./target/release/swarm-sort btc-pool --stratum-url pool.example.com:3333 --stratum-user <YOUR_ADDR>.worker1 --btc-wallet <YOUR_ADDR>
+
+# 0b. Run standalone 6-Engine Full 64-Round Bitcoin SHA-256d Micro-Arch Shootout:
 cargo run --release -- btc-bench --difficulty-bits 16 --blocks 2 --hashes 60000 --out-dir out/btc_bench
 # Or trigger via natural-language request (strictly guarded to local AutonomousEvolution, never Kaggle):
-cargo run --release -- build --request "Build a production-ready autonomous system that evolves new learning algorithms and evolutionary operators over hundreds or thousands of generations with failure recovery and Bitcoin mainnet compatibility" --offline
+cargo run --release -- build --request "Build an engine-level recursive self-improvement system with open-ended autonomous learning, live block-template mainnet mining, and wallet reward payout" --offline
 # Legacy v1.0 loop remains available via:
 cargo run --release -- evolve-v1 --generations 3 --difficulty-bits 12 --blocks 2 --offline --state-dir out/autonomous_swarm
 

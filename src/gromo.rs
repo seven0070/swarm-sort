@@ -62,6 +62,7 @@ pub struct GroMoGrowthStep {
     pub val_acc_after: f64,
     pub accepted: bool,
     pub reason: String,
+    pub train_steps_executed: usize,
 }
 
 /// Summary of an autonomous multi-step GroMo growth run.
@@ -343,20 +344,24 @@ pub fn top_k_svd(
 }
 
 /// Scans all dense hidden layers of `model`, computing each layer's expressivity
-/// bottleneck norm `||M_l||_F` and top singular value `sigma_1`.
-/// Returns reports ordered by `layer_idx` (`0..model.num_hidden_layers()`).
-pub fn spot_expressivity_bottleneck(
+/// bottleneck matrix `M_l = (1/N) G^T X`, Frobenius norm `||M_l||_F`, and top singular value
+/// `sigma_1`, returning `(reports, matrices, backprop_passes)` where `backprop_passes` is the
+/// exact number of full-dataset forward+backward passes performed (1 per hidden layer scanned).
+pub fn spot_expressivity_bottleneck_with_matrices(
     model: &NeuralModel,
     samples: &[Sample],
-) -> Vec<LayerBottleneckReport> {
+) -> (Vec<LayerBottleneckReport>, Vec<Option<BottleneckMatrix>>, usize) {
     let n_hidden = model.num_hidden_layers();
     let mut reports = Vec::with_capacity(n_hidden);
+    let mut matrices = Vec::with_capacity(n_hidden);
+    let mut backprop_passes = 0usize;
     for l_idx in 0..n_hidden {
         let in_dim = model.layers[l_idx].in_dim;
         let hidden_dim = model.layers[l_idx].out_dim;
         let next_out_dim = model.layers[l_idx + 1].out_dim;
         match compute_layer_bottleneck_matrix(model, l_idx, samples) {
             Ok(bm) => {
+                backprop_passes = backprop_passes.saturating_add(1);
                 let (_, sigmas, _) = top_k_svd(&bm.matrix, bm.rows, bm.cols, 1);
                 let top_s = sigmas.first().copied().unwrap_or(0.0);
                 reports.push(LayerBottleneckReport {
@@ -367,6 +372,7 @@ pub fn spot_expressivity_bottleneck(
                     bottleneck_norm: bm.bottleneck_norm,
                     top_singular_value: top_s,
                 });
+                matrices.push(Some(bm));
             }
             Err(_) => {
                 reports.push(LayerBottleneckReport {
@@ -377,10 +383,31 @@ pub fn spot_expressivity_bottleneck(
                     bottleneck_norm: 0.0,
                     top_singular_value: 0.0,
                 });
+                matrices.push(None);
             }
         }
     }
-    reports
+    (reports, matrices, backprop_passes)
+}
+
+/// Scans all dense hidden layers of `model`, returning `(reports, backprop_passes)` where
+/// `backprop_passes` is the exact number of full-dataset forward+backward passes executed.
+pub fn spot_expressivity_bottleneck_with_passes(
+    model: &NeuralModel,
+    samples: &[Sample],
+) -> (Vec<LayerBottleneckReport>, usize) {
+    let (reports, _, passes) = spot_expressivity_bottleneck_with_matrices(model, samples);
+    (reports, passes)
+}
+
+/// Scans all dense hidden layers of `model`, computing each layer's expressivity
+/// bottleneck norm `||M_l||_F` and top singular value `sigma_1`.
+/// Returns reports ordered by `layer_idx` (`0..model.num_hidden_layers()`).
+pub fn spot_expressivity_bottleneck(
+    model: &NeuralModel,
+    samples: &[Sample],
+) -> Vec<LayerBottleneckReport> {
+    spot_expressivity_bottleneck_with_passes(model, samples).0
 }
 
 /// Picks the hidden layer with the largest expressivity bottleneck norm `||M_l||_F`
@@ -451,6 +478,31 @@ pub fn gromo_grow_layer(
     samples: &[Sample],
     val_samples: &[Sample],
 ) -> GroMoGrowthStep {
+    gromo_grow_layer_with_precomputed_bottleneck(
+        model,
+        layer_idx,
+        new_neurons,
+        samples,
+        val_samples,
+        None,
+    )
+}
+
+/// Performs one GroMo SVD-initialized neuron growth step on `model.layers[layer_idx]`,
+/// optionally reusing a `precomputed_bottleneck` matrix already computed during bottleneck
+/// spotting so no redundant full-dataset backprop pass is executed.
+///
+/// `GroMoGrowthStep.train_steps_executed` strictly counts EVERY full-dataset forward+backward
+/// pass performed inside this call (the bottleneck pass if not precomputed + every actual Adam
+/// refinement step executed prior to any early divergence exit).
+pub fn gromo_grow_layer_with_precomputed_bottleneck(
+    model: &mut NeuralModel,
+    layer_idx: usize,
+    new_neurons: usize,
+    samples: &[Sample],
+    val_samples: &[Sample],
+    precomputed_bottleneck: Option<BottleneckMatrix>,
+) -> GroMoGrowthStep {
     let params_before = model.param_count();
     let eval_val = if val_samples.is_empty() {
         samples
@@ -477,15 +529,28 @@ pub fn gromo_grow_layer(
         val_acc_after: val_before.accuracy,
         accepted: false,
         reason,
+        train_steps_executed: 0,
     };
 
     if new_neurons == 0 || layer_idx >= model.num_hidden_layers() || samples.is_empty() {
         return fail_step("invalid layer_idx, zero new_neurons, or empty samples".to_string());
     }
 
-    let bottleneck = match compute_layer_bottleneck_matrix(model, layer_idx, samples) {
-        Ok(b) => b,
-        Err(e) => return fail_step(e),
+    let expected_cols = model.layers[layer_idx].in_dim;
+    let expected_rows = model.layers[layer_idx + 1].out_dim;
+    let valid_precomputed = precomputed_bottleneck.filter(|bm| {
+        bm.layer_idx == layer_idx
+            && bm.rows == expected_rows
+            && bm.cols == expected_cols
+            && bm.matrix.len() == expected_rows * expected_cols
+    });
+
+    let (bottleneck, mut train_steps_executed) = match valid_precomputed {
+        Some(bm) => (bm, 0usize),
+        None => match compute_layer_bottleneck_matrix(model, layer_idx, samples) {
+            Ok(b) => (b, 1usize), // 1 full bottleneck gradient pass
+            Err(e) => return fail_step(e),
+        },
     };
 
     let (u_vecs, s_vals, v_vecs) = top_k_svd(
@@ -497,6 +562,7 @@ pub fn gromo_grow_layer(
     if u_vecs.is_empty() || v_vecs.is_empty() {
         return GroMoGrowthStep {
             bottleneck_norm: bottleneck.bottleneck_norm,
+            train_steps_executed,
             ..fail_step("bottleneck matrix has zero numerical rank".to_string())
         };
     }
@@ -540,22 +606,34 @@ pub fn gromo_grow_layer(
         return GroMoGrowthStep {
             bottleneck_norm: bottleneck.bottleneck_norm,
             singular_values: s_vals,
+            train_steps_executed,
             ..fail_step("all gamma line-search expansions failed capacity/finiteness guard".to_string())
         };
     };
 
     let svd_init_train_loss = grown.evaluate(samples).loss;
 
-    // Brief Adam refinement with intermediate validation checkpointing so Adam never overshoots.
+    // Brief Adam refinement with intermediate validation checkpointing so Adam never overshoots,
+    // billing every single executed refinement gradient step accurately even on early exit.
     let mut best_refined = grown.clone();
     let mut best_refined_val = grown.evaluate(eval_val);
     let refine_lr = (grown.hparams.lr * 0.75).clamp(0.004, 0.03);
     let orig_lr = grown.hparams.lr;
     grown.hparams.lr = refine_lr;
 
+    let mut diverged = false;
     for _round in 0..5 {
-        grown.train_adam(samples, 5, None);
-        if !outputs_are_finite(&grown, eval_val) {
+        for _ in 0..5 {
+            let before_adam = grown.adam_step;
+            let step_loss = grown.train_adam(samples, 1, None);
+            let ran = grown.adam_step.saturating_sub(before_adam) as usize;
+            train_steps_executed = train_steps_executed.saturating_add(ran);
+            if !step_loss.is_finite() || !grown.flatten_params().iter().all(|v| v.is_finite()) {
+                diverged = true;
+                break;
+            }
+        }
+        if diverged || !outputs_are_finite(&grown, eval_val) {
             break;
         }
         let cur_val = grown.evaluate(eval_val);
@@ -614,6 +692,7 @@ pub fn gromo_grow_layer(
                 val_before.accuracy * 100.0,
                 best_refined_val.accuracy * 100.0
             ),
+            train_steps_executed,
         }
     } else {
         // Clean rollback to pre-growth model snapshot.
@@ -641,6 +720,7 @@ pub fn gromo_grow_layer(
                 best_refined_val.accuracy * 100.0,
                 best_refined_val.loss
             ),
+            train_steps_executed,
         }
     }
 }
@@ -662,17 +742,31 @@ pub fn run_gromo_autonomous_growth(
     let initial_params = model.param_count();
     let initial_arch = model.architecture_summary();
     let init_val = model.evaluate(eval_val);
-    let initial_scan = spot_expressivity_bottleneck(model, samples);
+    let (initial_scan, initial_matrices, initial_passes) =
+        spot_expressivity_bottleneck_with_matrices(model, samples);
 
     let mut step_logs = Vec::with_capacity(steps);
     let mut accepted_steps = 0usize;
+    let mut cached_first = Some((initial_scan.clone(), initial_matrices, initial_passes));
 
     for _ in 0..steps {
-        let scan = spot_expressivity_bottleneck(model, samples);
+        let (scan, mut matrices, scan_passes) = match cached_first.take() {
+            Some(first) => first,
+            None => spot_expressivity_bottleneck_with_matrices(model, samples),
+        };
         let Some(target_layer) = select_top_bottleneck_layer(&scan, neurons_per_step) else {
             break;
         };
-        let step = gromo_grow_layer(model, target_layer, neurons_per_step, samples, eval_val);
+        let precomputed = matrices.get_mut(target_layer).and_then(Option::take);
+        let mut step = gromo_grow_layer_with_precomputed_bottleneck(
+            model,
+            target_layer,
+            neurons_per_step,
+            samples,
+            eval_val,
+            precomputed,
+        );
+        step.train_steps_executed = step.train_steps_executed.saturating_add(scan_passes);
         if step.accepted {
             accepted_steps += 1;
         }
@@ -793,6 +887,7 @@ mod tests {
             step.svd_init_train_loss
         );
         assert!(step.accepted, "expected GroMo growth on narrow R=4 model to pass Tier-0 gate: {}", step.reason);
+        assert_eq!(step.train_steps_executed, 26, "expected 1 bottleneck pass + 25 Adam refinement steps");
         assert!(model.param_count() > params_before);
         assert_eq!(model.layers[0].out_dim, 6);
 
@@ -801,5 +896,60 @@ mod tests {
             let logits = model.predict_logits(&s.features);
             assert!(logits.iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn spot_bottleneck_counts_exact_backprop_passes_and_precomputed_avoids_double_pass() {
+        let template = BlockHeader::build_candidate_template(1, 12, 99);
+        let ds = build_pow_dataset(&template, 4, false, 120, 99);
+        let mut rng = Rng::new(123);
+
+        // 1-hidden-layer MLP -> exactly 1 full-dataset backprop pass on spot.
+        let mut model1 = NeuralModel::new_seed(
+            0,
+            ds.input_dim,
+            4,
+            ds.num_classes,
+            Activation::Tanh,
+            HyperParams::default(),
+            &mut rng,
+        );
+        model1.train_adam(&ds.train, 4, None);
+        let (rep1, mut mats1, passes1) =
+            spot_expressivity_bottleneck_with_matrices(&model1, &ds.train);
+        assert_eq!(rep1.len(), 1);
+        assert_eq!(passes1, 1);
+        let (rep1_p, passes1_p) = spot_expressivity_bottleneck_with_passes(&model1, &ds.train);
+        assert_eq!(rep1_p.len(), 1);
+        assert_eq!(passes1_p, 1);
+
+        // Empty sample slice executes 0 backprop passes.
+        let (_, empty_passes) = spot_expressivity_bottleneck_with_passes(&model1, &[]);
+        assert_eq!(empty_passes, 0);
+
+        // Precomputed bottleneck avoids recomputing the bottleneck matrix (25 Adam steps vs 26).
+        let mut clone_pre = model1.clone();
+        let mut clone_fresh = model1.clone();
+        let pre_bm = mats1[0].take();
+        let step_pre = gromo_grow_layer_with_precomputed_bottleneck(
+            &mut clone_pre,
+            0,
+            2,
+            &ds.train,
+            &ds.val,
+            pre_bm,
+        );
+        let step_fresh = gromo_grow_layer(&mut clone_fresh, 0, 2, &ds.train, &ds.val);
+        assert_eq!(step_pre.train_steps_executed, 25);
+        assert_eq!(step_fresh.train_steps_executed, 26);
+        assert_eq!(clone_pre.flatten_params(), clone_fresh.flatten_params());
+
+        // 2-hidden-layer MLP -> exactly 2 full-dataset backprop passes on spot.
+        let mut model2 = model1;
+        assert!(model2.insert_residual_layer(0, Activation::Silu, &mut rng));
+        assert_eq!(model2.num_hidden_layers(), 2);
+        let (rep2, passes2) = spot_expressivity_bottleneck_with_passes(&model2, &ds.train);
+        assert_eq!(rep2.len(), 2);
+        assert_eq!(passes2, 2);
     }
 }

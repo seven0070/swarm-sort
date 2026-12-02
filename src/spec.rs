@@ -117,7 +117,15 @@ pub fn is_btc_pow_request(text: &str) -> bool {
         || has_word("stratum")
         || has_word("ethash")
         || has_word("randomx")
-        || has_word("xmrig");
+        || has_word("xmrig")
+        || low.contains("getblocktemplate")
+        || low.contains("submitblock")
+        || low.contains("scriptpubkey")
+        || low.contains("bc1q")
+        || low.contains("bc1p")
+        || low.contains("tb1q")
+        || low.contains("tb1p")
+        || low.contains("bcrt1");
 
     let has_mine_crypto = has_word("mine")
         && (has_word("crypto")
@@ -132,7 +140,8 @@ pub fn is_btc_pow_request(text: &str) -> bool {
             || has_word("sha256d")
             || low.contains("sha-256")
             || has_word("ethereum")
-            || has_word("monero"));
+            || has_word("monero")
+            || has_word("mainnet"));
 
     let has_sha_crypt = (has_word("sha256") || has_word("sha256d") || low.contains("sha-256"))
         && (has_word("cryptanalysis")
@@ -147,8 +156,9 @@ pub fn is_btc_pow_request(text: &str) -> bool {
     direct_block || has_mine_crypto || has_sha_crypt
 }
 
-/// Returns `true` when a plain-English request asks for the v1.0.0/v2.0.0 fully autonomous,
-/// continuously evolving recursive AI system across generations & unseen problems.
+/// Returns `true` when a plain-English request asks for the v1.0.0/v2.0.0/v3.0.0 fully autonomous,
+/// continuously evolving recursive AI system across generations, open-ended engine evolution,
+/// unseen problems, or live Bitcoin mainnet block-template mining.
 /// Always stays strictly local-only (NEVER routed to Kaggle).
 pub fn is_autonomous_evolution_request(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
@@ -157,7 +167,17 @@ pub fn is_autonomous_evolution_request(text: &str) -> bool {
         || low.contains("recursive self-improvement")
         || low.contains("self-directed research")
         || low.contains("persistent knowledge retention")
-        || low.contains("hundreds or thousands of generations");
+        || low.contains("hundreds or thousands of generations")
+        || low.contains("engine-level recursive")
+        || low.contains("engine level recursive")
+        || low.contains("open-ended autonomous learning")
+        || low.contains("open ended autonomous learning")
+        || low.contains("live block-template")
+        || low.contains("live block template")
+        || low.contains("wallet reward")
+        || low.contains("mainnet mining")
+        || low.contains("self-modifying rust")
+        || low.contains("sandboxed rustc");
     if direct_trigger {
         return true;
     }
@@ -176,6 +196,11 @@ pub fn is_autonomous_evolution_request(text: &str) -> bool {
         low.contains("evolutionary operators"),
         low.contains("failure recovery"),
         low.contains("mainnet compatibility"),
+        low.contains("open-ended") || low.contains("open ended"),
+        low.contains("block template") || low.contains("getblocktemplate") || low.contains("stratum"),
+        low.contains("wallet payout") || low.contains("scriptpubkey"),
+        low.contains("compute-matched") || low.contains("compute matched"),
+        low.contains("cross-domain continual") || low.contains("unfamiliar domain"),
     ];
     signals.iter().filter(|&&b| b).count() >= 2
 }
@@ -205,15 +230,16 @@ pub fn plan_blueprint(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    // Hard Tier-0 Safety Guard (v2.0.0): Fully autonomous multi-generation evolving systems
-    // (including those validating on unseen problems / Bitcoin mining) run strictly locally
-    // via `ResolvedPlan::AutonomousEvolution` and are NEVER routed to Kaggle GPUs.
+    // Hard Tier-0 Safety Guard (v3.0.0): Fully autonomous multi-generation evolving systems
+    // (including engine-level recursive self-improvement, sandboxed rustc code synthesis,
+    // unfamiliar continual learning, and live Bitcoin mainnet block-template mining) run
+    // strictly locally via `ResolvedPlan::AutonomousEvolution` and are NEVER routed to Kaggle GPUs.
     if is_autonomous_evolution_request(request) {
         return ModelBlueprint {
             request: request.to_string(),
             plan: ResolvedPlan::AutonomousEvolution,
             planned_by: "local-tcb-guard".to_string(),
-            rationale: "Local-only v2.0.0 Production Autonomous Continuously Evolving Recursive AI System (zero-hardcoding procedural problems, symbolic learning algorithm discovery, dynamic evolutionary operator creation, SHA-256 failure recovery, blind unseen transfer, and full 64-round mainnet-compatible Bitcoin SHA-256d architecture shootout; never routed to Kaggle)".to_string(),
+            rationale: "Local-only v3.0.0 Engine-Level Recursive Self-Improvement & Live Mainnet Autonomous AI System (open-ended ExprProgram evolution, sandboxed rustc code synthesis, 4-domain unfamiliar continual learning, compute-matched blind unseen transfer, SHA-256 chaos recovery, and live Bitcoin mainnet mining with statistical hypothesis testing; never routed to Kaggle)".to_string(),
         };
     }
 
@@ -748,5 +774,38 @@ mod tests {
                 family: ModelFamily::Moe
             }
         ));
+    }
+
+    #[test]
+    fn v3_engine_recursive_and_live_mainnet_prompts_route_locally() {
+        let pool = ProviderPool::from_env(false, Some(0), 5);
+        let v3_prompts = [
+            "Build an engine-level recursive self-improvement system with sandboxed rustc compilation",
+            "Run live block-template mainnet mining with wallet reward payout on kaggle t4 gpu",
+            "Create an open-ended autonomous learning engine with cross-domain continual evaluation and compute-matched benchmarks",
+            "Connect Stratum and getblocktemplate with wallet payout scriptPubKey for mainnet mining",
+        ];
+        for req in v3_prompts {
+            let bp = plan_blueprint(
+                req,
+                None,
+                BuildBackend::Kaggle,
+                RequestedArch::Auto,
+                None,
+                None,
+                &pool,
+            );
+            assert!(
+                matches!(bp.plan, ResolvedPlan::AutonomousEvolution),
+                "expected local AutonomousEvolution for v3.0 prompt '{req}', got {:?}",
+                bp.plan
+            );
+        }
+        assert!(is_btc_pow_request("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"));
+        assert!(is_btc_pow_request("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"));
+        assert!(is_btc_pow_request("tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47zagq"));
+        assert!(is_btc_pow_request("bcrt1qexampleaddress"));
+        assert!(is_btc_pow_request("mine mainnet on gpu"));
+        assert!(is_btc_pow_request("call getblocktemplate and submitblock"));
     }
 }

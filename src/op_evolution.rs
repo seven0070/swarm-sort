@@ -334,6 +334,7 @@ pub struct OperatorExecutionResult {
     pub elapsed_ms: f64,
     pub param_delta: isize,
     pub applied_ops: usize,
+    pub actual_train_steps: usize,
 }
 
 /// Executes every [`AtomicOp`] in `op` sequentially on a cloned `base` model.
@@ -351,6 +352,7 @@ pub fn execute_operator(
     let base_params = base.param_count();
     let mut cand = base.clone();
     let mut applied_ops = 0usize;
+    let mut actual_train_steps = 0usize;
     let mut algo_used_id = algo_lib.best_algorithm().id;
     let scale = if step_scale.is_finite() {
         step_scale.clamp(0.25, 2.5)
@@ -368,15 +370,23 @@ pub fn execute_operator(
                     && cand.layers.len() >= 2
                     && !train_samples.is_empty()
                 {
-                    let reports = gromo::spot_expressivity_bottleneck(&cand, train_samples);
+                    let (reports, mut matrices, spot_passes) =
+                        gromo::spot_expressivity_bottleneck_with_matrices(&cand, train_samples);
+                    // Unconditionally bill every full-dataset backprop pass executed during
+                    // bottleneck spotting, even if select_top_bottleneck_layer returns None.
+                    actual_train_steps = actual_train_steps.saturating_add(spot_passes);
                     if let Some(layer_idx) = gromo::select_top_bottleneck_layer(&reports, add_neurons) {
-                        let g_res = gromo::gromo_grow_layer(
+                        let precomputed = matrices.get_mut(layer_idx).and_then(Option::take);
+                        let g_res = gromo::gromo_grow_layer_with_precomputed_bottleneck(
                             &mut cand,
                             layer_idx,
                             add_neurons,
                             train_samples,
                             inner_val,
+                            precomputed,
                         );
+                        actual_train_steps =
+                            actual_train_steps.saturating_add(g_res.train_steps_executed);
                         if g_res.accepted {
                             cand.push_lineage(format!(
                                 "op_gromo(L{layer_idx},+{})",
@@ -537,10 +547,25 @@ pub fn execute_operator(
                     .unwrap_or_else(|| algo_lib.select_ucb1(rng));
                 let eff_steps = ((steps as f64) * scale).round().clamp(4.0, 80.0) as usize;
                 let train_seed = rng.next_u64();
+                let init_valid = !train_samples.is_empty()
+                    && cand.param_count() > 0
+                    && eff_steps > 0
+                    && cand.flatten_params().iter().all(|v| v.is_finite());
+                let before_adam = cand.adam_step;
                 train_model_with_algorithm(&mut cand, train_samples, eff_steps, &algo, None, train_seed);
+                let completed = cand.adam_step.saturating_sub(before_adam) as usize;
+                let executed = if !init_valid {
+                    0
+                } else if completed >= eff_steps {
+                    completed
+                } else {
+                    // Early exit occurred after executing the backprop pass of step `completed`.
+                    completed.saturating_add(1).min(eff_steps)
+                };
+                actual_train_steps = actual_train_steps.saturating_add(executed);
                 algo_used_id = algo.id;
-                cand.push_lineage(format!("op_train(algo={},steps={eff_steps})", algo.id));
-                true
+                cand.push_lineage(format!("op_train(algo={},steps={executed})", algo.id));
+                executed > 0
             }
         };
 
@@ -568,6 +593,7 @@ pub fn execute_operator(
         elapsed_ms,
         param_delta,
         applied_ops,
+        actual_train_steps,
     }
 }
 
@@ -1283,5 +1309,96 @@ mod tests {
         assert_eq!(parsed.next_id, op_lib.next_id);
         assert_eq!(parsed.total_created, op_lib.total_created);
         assert_eq!(parsed.total_pruned, op_lib.total_pruned);
+    }
+
+    #[test]
+    fn execute_operator_bills_all_gromo_spot_passes_including_multi_layer_and_saturated_none() {
+        let algo_lib = AlgorithmLibrary::new_seeded();
+        let op_lib = OperatorLibrary::new_seeded();
+        let mut rng = Rng::new(9090);
+
+        let prob = generate_procedural_problem(ProceduralTaskSpec {
+            id: "gromo_billing_probe".to_string(),
+            family: ProceduralConceptFamily::NonlinearRadialManifold,
+            input_dim: 8,
+            num_classes: 3,
+            seed: 4242,
+            n_train: 60,
+            n_val: 24,
+            n_unseen: 24,
+        });
+        let train = &prob.train_val_dataset.train;
+        let val = &prob.train_val_dataset.val;
+        let gromo_train_op = &op_lib.operators[0]; // gromo_expand(4) -> train(steps=24)
+
+        // 1. 1-hidden-layer MLP: 1 spot pass + 25 Adam refine + 24 train = 50 exact passes.
+        let mlp1 = NeuralModel::new_seed(
+            0,
+            8,
+            10,
+            3,
+            Activation::Tanh,
+            HyperParams::default(),
+            &mut rng,
+        );
+        let res1 = execute_operator(gromo_train_op, &mlp1, train, val, &algo_lib, 1.0, &mut rng);
+        assert_eq!(
+            res1.actual_train_steps, 50,
+            "1-layer MLP gromo_train must bill 1 spot + 25 refine + 24 train = 50, got {}",
+            res1.actual_train_steps
+        );
+
+        // 2. 2-hidden-layer MLP: 2 spot passes + 25 Adam refine + 24 train = 51 exact passes.
+        let mut mlp2 = mlp1.clone();
+        assert!(mlp2.insert_residual_layer(0, Activation::Silu, &mut rng));
+        assert_eq!(mlp2.num_hidden_layers(), 2);
+        let res2 = execute_operator(gromo_train_op, &mlp2, train, val, &algo_lib, 1.0, &mut rng);
+        assert_eq!(
+            res2.actual_train_steps, 51,
+            "2-layer MLP gromo_train must bill 2 spot + 25 refine + 24 train = 51, got {}",
+            res2.actual_train_steps
+        );
+
+        // 3. Saturated width-64 MLP where select_top_bottleneck_layer returns None:
+        //    GroMoExpand MUST STILL unconditionally bill all hidden-layer spotting passes!
+        let gromo_only_op = EvolutionaryOperatorProgram {
+            id: 99,
+            name: "gromo_only".to_string(),
+            generation_created: 0,
+            parent_ids: Vec::new(),
+            steps: vec![AtomicOp::GroMoExpand { add_neurons: 4 }],
+            trials: 0,
+            verified_wins: 0,
+            cumulative_val_gain: 0.0,
+            avg_cost_ms: 0.0,
+            avg_param_delta: 0.0,
+        };
+        let mut sat_mlp1 = NeuralModel::new_seed(
+            1,
+            8,
+            64,
+            3,
+            Activation::Tanh,
+            HyperParams::default(),
+            &mut rng,
+        );
+        let res_sat1 =
+            execute_operator(&gromo_only_op, &sat_mlp1, train, val, &algo_lib, 1.0, &mut rng);
+        assert_eq!(
+            res_sat1.actual_train_steps, 1,
+            "saturated 1-layer MLP must still bill its 1 spotting backprop pass"
+        );
+        assert!(sat_mlp1.insert_residual_layer(0, Activation::Silu, &mut rng));
+        assert_eq!(sat_mlp1.num_hidden_layers(), 2);
+        let res_sat2 =
+            execute_operator(&gromo_only_op, &sat_mlp1, train, val, &algo_lib, 1.0, &mut rng);
+        assert_eq!(
+            res_sat2.actual_train_steps, 2,
+            "saturated 2-layer MLP must still bill both spotting backprop passes"
+        );
+
+        // 4. Empty train slice bills 0 steps even for TrainWithAlgo.
+        let res_empty = execute_operator(gromo_train_op, &mlp1, &[], val, &algo_lib, 1.0, &mut rng);
+        assert_eq!(res_empty.actual_train_steps, 0);
     }
 }
