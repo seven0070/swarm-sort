@@ -9,6 +9,12 @@ use swarm_sort::autonomous_loop::{run_autonomous_evolution, AutonomousConfig};
 use swarm_sort::autonomous_v2::{run_autonomous_v2, AutonomousV2Config};
 use swarm_sort::btc_arch_evolve::{evolve_btc_mining_architectures, BtcArchEvolveConfig};
 use swarm_sort::btc_evolve::{run_btc_evolve_organism, BtcEvolveConfig};
+use swarm_sort::btc_mainnet_live::{
+    run_live_mainnet_mining_benchmark, LiveMainnetMiningConfig, DEFAULT_AI_EVAL_HASHES,
+    DEFAULT_BENCHMARK_WALLET, DEFAULT_LIVE_HASHES_BUDGET, DEFAULT_STAT_HASHES_PER_STRATEGY,
+    MAX_LIVE_HASHES_BUDGET, MAX_STAT_HASHES_PER_STRATEGY, MIN_LIVE_HASHES_BUDGET,
+    MIN_STAT_HASHES_PER_STRATEGY,
+};
 use swarm_sort::btc_pow::{run_btc_pow_pipeline, BtcPowConfig};
 use swarm_sort::data_hub::{
     auto_discover_and_fetch_dataset, auto_discover_kaggle_dataset_ref, fetch_hf_dataset_to_local,
@@ -39,6 +45,7 @@ enum CommandMode {
     Build,
     Evolve,
     EvolveV1,
+    BtcMainnet,
     BtcBench,
     BtcPow,
     BtcEvolve,
@@ -118,7 +125,7 @@ struct CliArgs {
     gromo_steps: usize,
     shinka_iters: usize,
     shinka_islands: usize,
-    // v1.0 / v2.0 Autonomous Multi-Generation Self-Evolving AI System options
+    // v1.0 / v2.0 / v3.0 Autonomous Multi-Generation Self-Evolving AI System options
     generations: usize,
     generations_explicit: bool,
     difficulty_bits_explicit: bool,
@@ -128,7 +135,18 @@ struct CliArgs {
     budget_ms: f64,
     checkpoint_every: usize,
     bench_hashes: u64,
+    bench_hashes_explicit: bool,
     blind_tasks: usize,
+    // v3.0 Live Bitcoin Mainnet & Sandboxed Self-Modification options
+    btc_wallet: Option<String>,
+    btc_rpc_url: Option<String>,
+    btc_rpc_user: Option<String>,
+    btc_rpc_pass: Option<String>,
+    stratum_url: Option<String>,
+    stratum_user: Option<String>,
+    stratum_pass: Option<String>,
+    stat_hashes: u64,
+    no_self_modify: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -142,12 +160,16 @@ fn parse_args() -> Result<CliArgs, String> {
                 mode = CommandMode::Build;
                 i = 1;
             }
-            "evolve" | "autonomous" | "autonomous-evolve" | "evolve-v2" => {
+            "evolve" | "autonomous" | "autonomous-evolve" | "evolve-v2" | "evolve-v3" => {
                 mode = CommandMode::Evolve;
                 i = 1;
             }
             "evolve-v1" | "autonomous-v1" => {
                 mode = CommandMode::EvolveV1;
+                i = 1;
+            }
+            "btc-mainnet" | "mainnet-mine" | "mainnet" => {
+                mode = CommandMode::BtcMainnet;
                 i = 1;
             }
             "btc-bench" | "btc-shootout" | "btc-mainnet-bench" => {
@@ -288,7 +310,17 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut budget_ms = 50.0f64;
     let mut checkpoint_every = 0usize;
     let mut bench_hashes = 60_000u64;
+    let mut bench_hashes_explicit = false;
     let mut blind_tasks = 6usize;
+    let mut btc_wallet: Option<String> = None;
+    let mut btc_rpc_url: Option<String> = None;
+    let mut btc_rpc_user: Option<String> = None;
+    let mut btc_rpc_pass: Option<String> = None;
+    let mut stratum_url: Option<String> = None;
+    let mut stratum_user: Option<String> = None;
+    let mut stratum_pass: Option<String> = None;
+    let mut stat_hashes = DEFAULT_STAT_HASHES_PER_STRATEGY;
+    let mut no_self_modify = false;
 
     // Allow positional <user/slug> right after `kaggle-status` or `kaggle-pull`.
     if matches!(mode, CommandMode::KaggleStatus | CommandMode::KagglePull) {
@@ -650,6 +682,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --hashes '{v}'"))?
                     .clamp(1_024, 100_000_000);
+                bench_hashes_explicit = true;
             }
             "--blind-tasks" => {
                 i += 1;
@@ -661,6 +694,80 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --blind-tasks '{v}'"))?
                     .clamp(1, 50);
             }
+            "--btc-wallet" | "--wallet" => {
+                i += 1;
+                btc_wallet = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--btc-wallet requires a Bitcoin address (Bech32/Bech32m/Base58Check)")?
+                        .clone(),
+                );
+            }
+            "--btc-rpc-url" => {
+                i += 1;
+                btc_rpc_url = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--btc-rpc-url requires an http(s):// Bitcoin Core JSON-RPC URL")?
+                        .clone(),
+                );
+            }
+            "--btc-rpc-user" => {
+                i += 1;
+                btc_rpc_user = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--btc-rpc-user requires an RPC username")?
+                        .clone(),
+                );
+            }
+            "--btc-rpc-pass" => {
+                i += 1;
+                btc_rpc_pass = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--btc-rpc-pass requires an RPC password")?
+                        .clone(),
+                );
+            }
+            "--stratum-url" => {
+                i += 1;
+                stratum_url = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--stratum-url requires HOST:PORT")?
+                        .clone(),
+                );
+            }
+            "--stratum-user" => {
+                i += 1;
+                stratum_user = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--stratum-user requires a Stratum worker identifier")?
+                        .clone(),
+                );
+            }
+            "--stratum-pass" => {
+                i += 1;
+                stratum_pass = Some(
+                    raw_args
+                        .get(i)
+                        .ok_or("--stratum-pass requires a Stratum password")?
+                        .clone(),
+                );
+            }
+            "--stat-hashes" => {
+                i += 1;
+                let v = raw_args
+                    .get(i)
+                    .ok_or("--stat-hashes requires an integer in 4096..=2000000")?;
+                stat_hashes = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --stat-hashes '{v}'"))?
+                    .clamp(MIN_STAT_HASHES_PER_STRATEGY, MAX_STAT_HASHES_PER_STRATEGY);
+            }
+            "--no-self-modify" => no_self_modify = true,
             "-v" | "--verbose" => verbose = true,
             unknown => return Err(format!("unknown argument '{unknown}' (try --help)")),
         }
@@ -701,6 +808,14 @@ fn parse_args() -> Result<CliArgs, String> {
     if matches!(mode, CommandMode::EvolveV1) && !btc_blocks_explicit {
         btc_blocks = 2;
     }
+    if matches!(mode, CommandMode::BtcMainnet) {
+        if !out_dir_explicit {
+            out_dir = "out/btc_mainnet".to_string();
+        }
+        if !bench_hashes_explicit {
+            bench_hashes = DEFAULT_LIVE_HASHES_BUDGET;
+        }
+    }
     if matches!(mode, CommandMode::BtcBench) {
         if !out_dir_explicit {
             out_dir = "out/btc_bench".to_string();
@@ -711,6 +826,13 @@ fn parse_args() -> Result<CliArgs, String> {
         if !btc_blocks_explicit {
             btc_blocks = 2;
         }
+    }
+
+    if btc_rpc_pass.is_none() {
+        btc_rpc_pass = std::env::var("BTC_RPC_PASS").ok().filter(|s| !s.is_empty());
+    }
+    if stratum_pass.is_none() {
+        stratum_pass = std::env::var("STRATUM_PASS").ok().filter(|s| !s.is_empty());
     }
 
     Ok(CliArgs {
@@ -777,20 +899,31 @@ fn parse_args() -> Result<CliArgs, String> {
         budget_ms,
         checkpoint_every,
         bench_hashes,
+        bench_hashes_explicit,
         blind_tasks,
+        btc_wallet,
+        btc_rpc_url,
+        btc_rpc_user,
+        btc_rpc_pass,
+        stratum_url,
+        stratum_user,
+        stratum_pass,
+        stat_hashes,
+        no_self_modify,
     })
 }
 
 fn print_help() {
     println!(
-        "swarm-sort v2.0.0 — Production Autonomous Continuously Evolving Pure-Rust AI System\n\
-         (Zero-Hardcoding Procedural Evolution, Symbolic Learning Algorithm Discovery, Dynamic Evolutionary Operators,\n\
-          SHA-256 Chaos Failure Recovery, Blind Unseen Transfer, Mainnet-Compatible Full 64-Round Bitcoin SHA-256d\n\
-          Shootout, GroMo + NEAT + Avalanche + ShinkaEvolve + SwarmSort, Platonic Core & Kaggle Bridge)\n\
+        "swarm-sort v3.0.0 — Engine-Level Recursive Self-Improvement & Live Mainnet Pure-Rust AI System\n\
+         (Open-Ended ExprProgram Evolution, Sandboxed rustc Code Synthesis & Verification, 4-Domain Unfamiliar\n\
+          Continual Learning, Strict Compute-Matched 8-Task Blind Unseen Transfer, Live Bitcoin Mainnet Mining &\n\
+          Statistical Hypothesis Testing, SHA-256 Chaos Failure Recovery, GroMo + NEAT + Avalanche + ShinkaEvolve)\n\
          \n\
          SUBCOMMANDS:\n\
-           evolve          Run v2.0.0 Production Autonomous Multi-Generation Swarm (1..=100,000 gens, SHA-256 recovery, blind transfer & BTC shootout)\n\
-           btc-bench       Run standalone Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout (100% safe Rust)\n\
+           evolve          Run v3.0.0 Unified Engine-Level Recursive Swarm (1..=100,000 gens, ExprVM, rustc self-mod, 4-domain CL, 8-task compute-matched blind suite & live BTC mainnet)\n\
+           btc-mainnet     Run standalone Live Bitcoin Mainnet full 64-round SHA-256d mining, wallet payout scriptPubKey, 6-strategy z/p/Chi^2 test & CPU/GPU/ASIC table (alias: mainnet-mine)\n\
+           btc-bench       Run standalone Mainnet-Compatible Full 64-Round Bitcoin SHA-256d 6-Engine Micro-Arch Shootout (100% safe Rust)\n\
            evolve-v1       Run legacy v1.0.0 Autonomous Multi-Generation Loop (4 built-in domains)\n\
            build           Plan & build an AI model from --request / --data / --auto-data (default)\n\
            btc-evolve      Run local-only v0.9 Self-Evolving Bitcoin PoW AI Organism (NEAT + GroMo + Avalanche + ShinkaEvolve)\n\
@@ -809,18 +942,27 @@ fn print_help() {
            factory         Run Code-Synthesizing Swarm Sort to emit a standalone Python or Rust project\n\
            probe           Check NVIDIA NIM + Token Harbor + Kaggle connectivity\n\
          \n\
-         PRODUCTION AUTONOMOUS SWARM & BTC-BENCH FLAGS (v2.0.0, 100% local):\n\
+         AUTONOMOUS v3.0.0 & LIVE BITCOIN MAINNET FLAGS (100% local, never Kaggle):\n\
            --generations <N>                       Generations to execute per run, 1..=100000 (resumes automatically; default: 20)\n\
            --state-dir <DIR>                       SHA-256 checkpointed state & report dir (default: out/autonomous_v2)\n\
            --dataset <PATH.csv>                    Optional arbitrary CSV task appended to procedural curriculum\n\
            --budget-ms <F64>                       Pareto compute budget ms/gen, 5.0..=10000.0 (default: 50.0)\n\
            --checkpoint-every <N>                  Checkpoint & deep-audit interval (0=auto: 2/10/50)\n\
-           --hashes <U64>                          Full 64-round SHA-256d hashes per architecture benchmark (default: 60000)\n\
+           --no-self-modify                        Skip end-of-run sandboxed `rustc -O -D warnings` compilation step\n\
+           --btc-wallet <ADDRESS>                  Bitcoin payout wallet (Bech32 P2WPKH/P2WSH, Bech32m P2TR, Base58 P2PKH/P2SH)\n\
+           --btc-rpc-url <URL>                     Optional Bitcoin Core JSON-RPC URL (`getblocktemplate` / `submitblock`)\n\
+           --btc-rpc-user <USER>                   Optional Bitcoin Core JSON-RPC username (passed via curl stdin)\n\
+           --btc-rpc-pass <PASS>                   Optional Bitcoin Core JSON-RPC password (passed via curl stdin; fallback env: BTC_RPC_PASS)\n\
+           --stratum-url <HOST:PORT>               Optional Stratum v1 TCP pool endpoint\n\
+           --stratum-user <WORKER>                 Optional Stratum v1 worker username\n\
+           --stratum-pass <PASS>                   Optional Stratum v1 worker password (fallback env: STRATUM_PASS)\n\
+           --hashes <U64>                          Full 64-round SHA-256d hashes (`btc-mainnet`: default 2000000; `btc-bench`: default 60000)\n\
+           --stat-hashes <U64>                     Hashes per strategy in 6-strategy z/p/Chi^2 test, 4096..=2000000 (default: 262144)\n\
            --blind-tasks <N>                       Brand-new unseen blind transfer tasks to benchmark at end (default: 6)\n\
            --difficulty-bits <N>                   Full 64-round regtest Bitcoin difficulty bits, 4..=20 (default: 16 evolve/btc-bench, 12 legacy)\n\
            --blocks <N>                            Verified Bitcoin blocks to mine in audit/shootout (default: 2)\n\
            --live-research                         Enable live arXiv/HF/GitHub/Kaggle self-directed research when online\n\
-           --offline                               100% deterministic local-only execution\n\
+           --offline                               100% deterministic local-only execution (uses verified Block #840,000 mainnet anchor)\n\
          \n\
          SELF-EVOLVING BITCOIN POW ORGANISM FLAGS (v0.9, 100% local):\n\
            --neat-gens <N>                         NEAT structural neuroevolution generations (default: 8)\n\
@@ -828,7 +970,7 @@ fn print_help() {
            --shinka-iters <N>                      ShinkaEvolve policy self-improvement iterations (default: 8)\n\
            --islands <N>                           ShinkaEvolve multi-island archive count, 1..=8 (default: 2)\n\
            --samples <N>                           Balanced 50/50 dataset size per experience / rung (default: 400 btc-evolve / 600 btc-pow)\n\
-           --out-dir <DIR>                         Output directory for exported artifacts (default: out/btc_evolve_model / out/btc_pow_model)\n\
+           --out-dir <DIR>                         Output directory for exported artifacts (default: out/btc_mainnet / out/btc_evolve_model)\n\
          \n\
          PLATONIC REASONING CORE FLAGS (v0.7):\n\
            --loops <N>                             Weight-tied latent thinking loops for `reason` (default: 4)\n\
@@ -866,7 +1008,7 @@ fn print_help() {
            --roster <auto|core4|elemental8|dynamic> Elemental swarm topology (default: auto)\n\
            --llm-calls <N|all>                     Live cloud LLM call cap (default: 16)\n\
            --offline                               Skip cloud LLM APIs (deterministic local-tcb only)\n\
-           --out-dir <DIR>                         Output directory for factory / Kaggle / btc-pow runs\n\
+           --out-dir <DIR>                         Output directory for factory / Kaggle / btc-pow / btc-mainnet runs\n\
            -v, --verbose                           Print detailed step / Kaggle log output"
     );
 }
@@ -1048,6 +1190,12 @@ fn run_kaggle_build_cmd(
     args: &CliArgs,
     pool: &ProviderPool,
 ) -> Result<(), String> {
+    if args.btc_wallet.is_some() || args.btc_rpc_url.is_some() || args.stratum_url.is_some() {
+        return Err(
+            "refusing to run Bitcoin mainnet/wallet/RPC/Stratum workload on Kaggle (Kaggle AUP prohibits crypto mining). Use local `swarm-sort btc-mainnet` or `swarm-sort evolve` instead."
+                .to_string(),
+        );
+    }
     for (field, val) in [
         ("request", Some(request)),
         ("slug", args.kaggle_slug.as_deref()),
@@ -1059,7 +1207,7 @@ fn run_kaggle_build_cmd(
         if let Some(s) = val {
             if is_btc_pow_request(s) || is_autonomous_evolution_request(s) {
                 return Err(format!(
-                    "refusing to run local-only PoW/autonomous-evolution workload on Kaggle (matched --{field}; Kaggle AUP prohibits crypto mining). Use local `swarm-sort evolve` or `swarm-sort btc-pow` instead."
+                    "refusing to run local-only PoW/autonomous-evolution workload on Kaggle (matched --{field}; Kaggle AUP prohibits crypto mining). Use local `swarm-sort evolve`, `swarm-sort btc-mainnet`, or `swarm-sort btc-pow` instead."
                 ));
             }
         }
@@ -2199,6 +2347,16 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
         .as_deref()
         .or_else(|| args.data_path.as_deref().filter(|p| p.ends_with(".csv")))
         .map(PathBuf::from);
+    let btc_wallet = args
+        .btc_wallet
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BENCHMARK_WALLET.to_string());
+    let live_mainnet_hashes = if args.bench_hashes_explicit {
+        args.bench_hashes
+            .clamp(MIN_LIVE_HASHES_BUDGET, MAX_LIVE_HASHES_BUDGET)
+    } else {
+        DEFAULT_LIVE_HASHES_BUDGET
+    };
 
     let cfg = AutonomousV2Config {
         generations,
@@ -2213,22 +2371,34 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
         live_research: args.live_research && !args.offline,
         seed: args.seed,
         verbose: args.verbose,
+        enable_rustc_self_modify: !args.no_self_modify,
+        btc_wallet,
+        btc_rpc_url: args.btc_rpc_url.clone(),
+        btc_rpc_user: args.btc_rpc_user.clone(),
+        btc_rpc_pass: args.btc_rpc_pass.clone(),
+        stratum_url: args.stratum_url.clone(),
+        stratum_user: args.stratum_user.clone(),
+        stratum_pass: args.stratum_pass.clone(),
+        live_mainnet_hashes,
+        mainnet_stat_hashes: args
+            .stat_hashes
+            .clamp(MIN_STAT_HASHES_PER_STRATEGY, MAX_STAT_HASHES_PER_STRATEGY),
+        mainnet_online: !args.offline,
     };
 
     println!("==========================================================================");
-    println!("  SWARM SORT v2.0.0 — Production Autonomous Recursive Swarm Engine");
-    println!("  (Zero-Hardcoding | Algo & Op Synthesis | SHA-256 Recovery | Mainnet SHA-256d)");
+    println!("  SWARM SORT v3.0.0 — Engine-Level Recursive Self-Improvement & Live Mainnet");
+    println!("  (ExprVM | Sandboxed rustc | 4-Domain CL | 8-Task Compute-Matched | Live BTC)");
     println!("==========================================================================");
     println!(
-        "  Config      : gens={} | state_dir={} | budget={:.1}ms/gen | ckpt_every={} | btc_diff={}b | blocks={} | hashes={} | blind={} | seed={}",
+        "  Config      : gens={} | state_dir={} | budget={:.1}ms/gen | rustc_mod={} | mainnet_online={} | live_H={} | stat_H={} | seed={}",
         cfg.generations,
         cfg.state_dir.display(),
         cfg.budget_ms_per_gen,
-        cfg.effective_checkpoint_interval(cfg.generations),
-        cfg.difficulty_bits,
-        cfg.blocks_per_audit,
-        cfg.btc_bench_hashes,
-        cfg.blind_transfer_tasks,
+        cfg.enable_rustc_self_modify,
+        cfg.mainnet_online,
+        cfg.live_mainnet_hashes,
+        cfg.mainnet_stat_hashes,
         cfg.seed
     );
     if let Some(ref csv) = cfg.custom_csv {
@@ -2255,14 +2425,14 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
         );
     }
 
-    // 2. Chaos Failure Recovery Status
+    // 2. Chaos Failure Recovery Status & Persistence
     println!(
         "\n  [2. Startup SHA-256 Integrity & Chaos Recovery] {} | {}",
         if rep.recovery_report.recovered { "RECOVERED" } else { "CLEAN" },
         rep.recovery_report.summary
     );
     println!(
-        "    Persistence : {} -> Executed Generations {}..={} | Curriculum: {} tasks ({})",
+        "    Persistence : {} -> Generations {}..={} | Curriculum: {} tasks ({})",
         if rep.resumed_from_generation > 0 {
             format!("RESUMED from Gen {}", rep.resumed_from_generation)
         } else {
@@ -2274,7 +2444,7 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
         rep.curriculum_task_ids.join(", ")
     );
     println!(
-        "    Telemetry   : experiments={} | promotions={} | rejections={} | est_FLOPs={:.3e} | peak_params={} | step_scale={:.3}",
+        "    Telemetry   : exp={} | promos={} | rej={} | est_FLOPs={:.3e} | peak_params={} | step_scale={:.3}",
         rep.ledger.total_experiments,
         rep.ledger.total_promotions,
         rep.ledger.total_rejections,
@@ -2284,7 +2454,7 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
     );
 
     // 3. Cross-Generation Progression Table
-    println!("\n  [3. Cross-Generation Progression (Read-Only Unseen Holdouts)]");
+    println!("\n  [3. Cross-Generation Progression (Strict Zero-Leakage Read-Only Unseen Holdouts)]");
     println!(
         "    {:>5} | {:>8} | {:>9} | {:>8} | {:>8} | {:>7} | {:>7} | {:>6} | {:>6} | {:>6}",
         "Gen", "InnerVal", "UnseenAcc", "UnLoss", "BTC_R4", "NEAT", "Shinka", "AvForg", "Algos", "Ops"
@@ -2310,55 +2480,87 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
         }
     }
 
-    // 4. Discovered Learning Algorithms vs Adam
+    // 4. Open-Ended Symbolic ExprProgram Engine Evolution
+    let best_rule = rep.expr_archive.best_update_rule();
+    let best_act = rep.expr_archive.best_activation();
+    let best_pol = rep.expr_archive.best_selection_policy();
     println!(
-        "\n  [4. Discovered Symbolic Learning Algorithms vs Adam] (discovered={}, active={}, pruned={})",
-        rep.algo_library.total_discovered,
-        rep.algo_library.algorithms.len(),
-        rep.algo_library.total_pruned
+        "\n  [4. Open-Ended ExprProgram Engine Evolution] (rules=+{}, acts=+{}, policies=+{})",
+        rep.expr_archive.total_rules_invented,
+        rep.expr_archive.total_acts_invented,
+        rep.expr_archive.total_policies_invented
     );
-    let mut algos = rep.algo_library.algorithms.clone();
-    let algo_tot = rep.algo_library.total_trials();
-    algos.sort_by(|a, b| {
-        b.ucb1_score(algo_tot)
-            .partial_cmp(&a.ucb1_score(algo_tot))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    for a in algos.iter().take(5) {
-        let mean_gain = if a.trials > 0 { a.cumulative_val_gain / a.trials as f64 } else { 0.0 };
-        println!(
-            "    - #{:<3} {:<30} | g={:<4} | tries={:<3} | wins={:<3} | gain={:>+7.4} | {}",
-            a.id,
-            a.name,
-            a.generation_discovered,
-            a.trials,
-            a.wins_vs_adam,
-            mean_gain,
-            a.formula_spec()
-        );
+    println!(
+        "    Best Optimizer  : {} (tries={}, wins={}) -> {}",
+        best_rule.name,
+        best_rule.trials,
+        best_rule.wins_vs_adam,
+        best_rule.formula()
+    );
+    println!(
+        "    Best Activation : {} (tries={}, wins={}) -> {}",
+        best_act.name,
+        best_act.trials,
+        best_act.wins,
+        best_act.formula()
+    );
+    println!(
+        "    Best Sel Policy : {} (tries={}, wins={}) -> {}",
+        best_pol.name,
+        best_pol.trials,
+        best_pol.wins,
+        best_pol.formula()
+    );
+
+    // 5. Sandboxed rustc Self-Modification & Verification
+    println!(
+        "\n  [5. Sandboxed rustc Self-Modification] (promoted={}, rolled_back={}, sec_rejections={})",
+        rep.module_registry.total_promoted,
+        rep.module_registry.total_rolled_back,
+        rep.module_registry.total_security_rejections
+    );
+    if rep.newly_synthesized_modules.is_empty() {
+        println!("    Skipped (--no-self-modify enabled).");
+    } else {
+        for m in &rep.newly_synthesized_modules {
+            println!(
+                "    - #{:<3} {:<16} {:<24} | sec={} | rustc={} | diff={:.1e} | {:.2}ns vs VM {:.2}ns ({:.2}x) | {}",
+                m.id,
+                m.kind,
+                m.name,
+                if m.security_passed { "PASS" } else { "FAIL" },
+                if m.compiled_ok { "OK" } else { "ERR" },
+                m.max_abs_diff,
+                m.compiled_ns_per_eval,
+                m.vm_ns_per_eval,
+                m.compiled_speedup_x,
+                if m.promoted { "PROMOTED" } else { "ROLLED_BACK" }
+            );
+        }
     }
 
-    // 5. Dynamically Created Evolutionary Operators
+    // 6. Symbolic Learning Algorithms & Created Evolutionary Operators
     println!(
-        "\n  [5. Created Evolutionary Operators] (created={}, active={}, pruned={})",
+        "\n  [6. Symbolic Learning Algorithms & Evolutionary Operators] (algos=+{} active={}, ops=+{} active={})",
+        rep.algo_library.total_discovered,
+        rep.algo_library.algorithms.len(),
         rep.op_library.total_created,
-        rep.op_library.operators.len(),
-        rep.op_library.total_pruned
+        rep.op_library.operators.len()
     );
-    let mut ops = rep.op_library.operators.clone();
-    let op_tot = rep.op_library.total_trials();
-    let b_ms = rep.resource_optimizer.budget_ms_per_gen;
-    ops.sort_by(|a, b| {
-        b.ucb1_pareto_score(op_tot, b_ms)
-            .partial_cmp(&a.ucb1_pareto_score(op_tot, b_ms))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    for o in ops.iter().take(5) {
+    let top_algo = rep.algo_library.best_algorithm();
+    println!(
+        "    Top Algo : #{} {} (tries={}, wins={}) -> {}",
+        top_algo.id,
+        top_algo.name,
+        top_algo.trials,
+        top_algo.wins_vs_adam,
+        top_algo.formula_spec()
+    );
+    for o in rep.op_library.select_proven_elites(2) {
         println!(
-            "    - #{:<3} {:<24} | g={:<4} | tries={:<3} | wins={:<3} | {:>5.1}ms | {}",
+            "    Top Op   : #{} {} (tries={}, wins={}, {:.1}ms) -> {}",
             o.id,
             o.name,
-            o.generation_created,
             o.trials,
             o.verified_wins,
             o.avg_cost_ms,
@@ -2366,98 +2568,296 @@ fn run_autonomous_evolve_v2_cmd(args: &CliArgs, pool: &ProviderPool) -> Result<(
         );
     }
 
-    // 6. Blind Unseen Generalization Transfer Shootout
-    let bt = &rep.blind_transfer;
+    // 7. 4-Domain Unfamiliar Cross-Domain Continual Learning
+    let gc = &rep.general_continual;
+    println!("\n  [7. 4-Domain Unfamiliar Cross-Domain Continual Learning (Graph->Chaos->Temporal->Radial)]");
     println!(
-        "\n  [6. Blind Unseen Transfer Shootout ({} Never-Seen Procedural Tasks)]",
-        bt.tasks.len()
+        "    Naive Continual   : avg_acc={:.2}% | forgetting={:.2}% | BWT={:+.2}%",
+        gc.naive_avg_acc * 100.0,
+        gc.naive_forgetting * 100.0,
+        gc.naive_bwt * 100.0
     );
     println!(
-        "    Mean Unseen Acc : Baseline MLP+Adam {:.1}% vs Evolved v2.0 {:.1}% (delta {:+.1}% | record {}W-{}T-{}L)",
-        bt.baseline_mean_unseen_acc * 100.0,
-        bt.evolved_mean_unseen_acc * 100.0,
-        bt.mean_acc_delta * 100.0,
-        bt.evolved_wins,
-        bt.ties,
-        bt.baseline_wins
+        "    EWC + Replay      : avg_acc={:.2}% | forgetting={:.2}% | BWT={:+.2}% (forgetting_reduction={:+.2}%, acc_gain={:+.2}%)",
+        gc.ewc_replay_avg_acc * 100.0,
+        gc.ewc_replay_forgetting * 100.0,
+        gc.ewc_replay_bwt * 100.0,
+        gc.forgetting_reduction * 100.0,
+        gc.avg_acc_gain * 100.0
     );
-    println!(
-        "    Compute Budget  : Best-of-{} inner-val evolved ({} total steps) vs single-shot static MLP+Adam ({} total steps)",
-        bt.candidates_per_task,
-        bt.evolved_total_steps,
-        bt.baseline_total_steps
-    );
-    for t in &bt.tasks {
-        println!(
-            "    - {:<32} ({:>2}D->{}C) | Base {:>5.1}% vs Evo {:>5.1}% ({:>+5.1}%) | {:<6} ({:>4}p) | {}",
-            t.task_id,
-            t.input_dim,
-            t.num_classes,
-            t.baseline_unseen_acc * 100.0,
-            t.evolved_unseen_acc * 100.0,
-            t.acc_delta * 100.0,
-            t.evolved_family,
-            t.evolved_params,
-            t.winner.to_uppercase()
-        );
-    }
 
-    // 7. Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Shootout
-    let btc = &rep.btc_shootout;
-    println!("\n  [7. Full 64-Round Bitcoin SHA-256d Architecture Shootout (100% Safe Rust)]");
+    // 8. Strict Compute-Matched 8-Task Blind Unseen Generalization Suite
+    let cmb = &rep.compute_matched_blind;
     println!(
-        "    Tier-0 Bit-Exact : {} ({} nonces + 4 historical mainnet blocks)",
-        if btc.all_engines_bit_exact { "PASS" } else { "FAIL" },
-        btc.tier0_equivalence_nonces
+        "\n  [8. Strict Compute-Matched 8-Task Blind Unseen Suite (Exact Step Parity: {}=={} steps)]",
+        cmb.compute_matched_total_steps, cmb.evolved_total_steps
     );
     println!(
-        "    Winning Arch     : {} | {:.2} MH/s ({:.2}x vs naive {:.2} MH/s) | {:.2} J/MH ({:.1} kH/J, {})",
+        "    Mean Unseen Acc   : SingleShot {:.2}% ({} steps) | ComputeMatched Best-of-5 {:.2}% | Evolved v3.0 {:.2}%",
+        cmb.single_shot_mean_acc * 100.0,
+        cmb.single_shot_total_steps,
+        cmb.compute_matched_mean_acc * 100.0,
+        cmb.evolved_mean_acc * 100.0
+    );
+    println!(
+        "    vs SingleShot     : delta={:+.2}% | t={:+.3} | p={:.5} | W/T/L={}/{}/{}",
+        cmb.stats_vs_single_shot.mean_delta * 100.0,
+        cmb.stats_vs_single_shot.t_stat,
+        cmb.stats_vs_single_shot.p_value_two_tailed,
+        cmb.stats_vs_single_shot.wins,
+        cmb.stats_vs_single_shot.ties,
+        cmb.stats_vs_single_shot.losses
+    );
+    println!(
+        "    vs ComputeMatched : delta={:+.2}% | t={:+.3} | p={:.5} | W/T/L={}/{}/{}",
+        cmb.stats_vs_compute_matched.mean_delta * 100.0,
+        cmb.stats_vs_compute_matched.t_stat,
+        cmb.stats_vs_compute_matched.p_value_two_tailed,
+        cmb.stats_vs_compute_matched.wins,
+        cmb.stats_vs_compute_matched.ties,
+        cmb.stats_vs_compute_matched.losses
+    );
+
+    // 9. Live Bitcoin Mainnet Mining & 6-Strategy Statistical Hypothesis Test
+    let lm = &rep.live_mainnet_report;
+    let btc = &rep.btc_shootout;
+    println!("\n  [9. Live Bitcoin Mainnet Full 64-Round Mining & 6-Strategy Statistical Test]");
+    println!(
+        "    Candidate Block : #{} via {} (live={}, mempool_txs={}, nBits=0x{:08x}, diff={:.2})",
+        lm.template.height,
+        lm.template.source,
+        lm.template.fetched_live,
+        lm.template.mempool_txids_included,
+        lm.template.bits,
+        lm.template.mainnet_difficulty
+    );
+    println!(
+        "    Wallet Payout   : {} ({}/{}) -> scriptPubKey={}",
+        lm.template.wallet.address,
+        lm.template.wallet.kind,
+        lm.template.wallet.network,
+        lm.template.wallet.script_pubkey_hex()
+    );
+    println!(
+        "    Live Session    : {} hashes -> {} ({:.2} ns/H, {:.2} nJ/H, {:.2} kH/J) | Best lz={}b | Mainnet Blocks={}",
+        lm.live_hashes_executed,
+        lm.live_formatted_hashrate,
+        lm.live_ns_per_hash,
+        lm.live_energy.nanojoules_per_hash,
+        lm.live_energy.kh_per_joule,
+        lm.best_live_hash.leading_zero_bits,
+        lm.valid_mainnet_blocks_discovered
+    );
+    println!(
+        "    Best Live Hash  : {}",
+        lm.best_live_hash.hash_hex
+    );
+    println!(
+        "    Hypothesis Test : 6 strategies vs Sequential Brute-Force -> any_beats_bruteforce={}",
+        lm.any_strategy_beats_bruteforce
+    );
+    println!(
+        "    6-Engine Bench  : {} ({:.2} MH/s, {:.2}x vs naive, bit-exact={}, {} regtest blocks @ {}b)",
         btc.winner.config.name,
         btc.winner.hashrate_hps / 1_000_000.0,
         btc.winner.speedup_vs_naive,
-        btc.naive_baseline.hashrate_hps / 1_000_000.0,
-        btc.winner.energy.joules_per_mh,
-        btc.winner.energy.kh_per_joule,
-        btc.winner.energy.source
-    );
-    println!(
-        "    Neural Hybrid    : {:.0} H/s | neural_overhead={:.2}% ({:.3}x of naive)",
-        btc.neural_hybrid_benchmark.hashrate_hps,
-        btc.neural_hybrid_benchmark.neural_overhead_pct,
-        btc.neural_hybrid_benchmark.speedup_vs_naive
-    );
-    println!(
-        "    Mined Blocks     : {} verified @ {}-bit | Mainnet #840k ETA: {:.3e} years (diff={:.2e})",
+        btc.all_engines_bit_exact,
         btc.mined_blocks.len(),
-        btc.config.difficulty_bits,
-        btc.winner_mainnet_eta_years,
-        btc.mainnet_block840k_difficulty
+        btc.config.difficulty_bits
     );
-    for mb in &btc.mined_blocks {
-        println!(
-            "      Block #{} | lz={}b | target={} | winner {:.2} MH/s vs naive {:.2} MH/s ({:.2}x) | {}",
-            mb.height,
-            mb.winner_leading_zero_bits,
-            if mb.winner_meets_compact_target { "PASS" } else { "FAIL" },
-            mb.winner_hashrate_hps / 1_000_000.0,
-            mb.naive_hashrate_hps / 1_000_000.0,
-            mb.mining_hashrate_speedup,
-            mb.winner_pow_hash_hex
-        );
-    }
 
-    // 8. Explicit Scientific & Computational Limitations
-    println!("\n  [8. Explicit Scientific & Computational Limitations]");
+    // 10. Explicit Scientific, Cryptographic & Hardware Limitations
+    println!("\n  [10. Explicit Scientific, Cryptographic & Hardware Limitations]");
+    println!("    - {}", lm.scientific_verdict);
     println!("    - {}", btc.cryptographic_limitations);
-    println!("    - {}", btc.neural_overhead_analysis);
-    println!("    - Compute & Search Scope: CPU-only pure-Rust compact models (<=2,500 params) over bounded symbolic optimizer & operator grammars.");
+    println!("    - Scope: Acyclic <=24-op ExprPrograms compiled in env_clear() rustc sandbox; CPU-only models (<=2,500 params) ~7-8 orders below SHA-256 ASICs.");
 
     println!("\n  ------------------------------------------------------------------------");
     println!("  Total Runtime : {:.2} s ({:.1} ms)", rep.total_elapsed_ms / 1000.0, rep.total_elapsed_ms);
     println!("  State Dir     : {}", rep.state_dir.display());
-    println!("  Artifacts     : v2_ledger.json, active_manifest.json, checkpoints/gen_{:06}/, algorithms_library.json,", rep.end_generation);
-    println!("                  operators_library.json, resource_optimizer.json, generation_trajectory.csv,");
-    println!("                  blind_transfer_report.json, btc_mining_shootout.json, production_benchmark_report.md");
+    println!("  Artifacts     : v2_ledger.json, active_manifest.json, checkpoints/gen_{:06}/,", rep.end_generation);
+    println!("                  expr_engine_archive.json, synthesized_modules_registry.json, verified_modules/,");
+    println!("                  general_continual_report.json, compute_matched_blind_report.json, blind_transfer_report.json,");
+    println!("                  btc_live_mainnet_report.json, btc_live_mainnet_report.md, btc_mining_shootout.json,");
+    println!("                  production_benchmark_report.md");
+    println!("==========================================================================");
+    Ok(())
+}
+
+fn run_btc_mainnet_cmd(args: &CliArgs) -> Result<(), String> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 16);
+    let wallet_address = args
+        .btc_wallet
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BENCHMARK_WALLET.to_string());
+    let cfg = LiveMainnetMiningConfig {
+        wallet_address,
+        rpc_url: args.btc_rpc_url.clone(),
+        rpc_user: args.btc_rpc_user.clone(),
+        rpc_pass: args.btc_rpc_pass.clone(),
+        stratum_url: args.stratum_url.clone(),
+        stratum_worker: args.stratum_user.clone(),
+        stratum_password: args.stratum_pass.clone(),
+        live_hashes_budget: args
+            .bench_hashes
+            .clamp(MIN_LIVE_HASHES_BUDGET, MAX_LIVE_HASHES_BUDGET),
+        stat_hashes_per_strategy: args
+            .stat_hashes
+            .clamp(MIN_STAT_HASHES_PER_STRATEGY, MAX_STAT_HASHES_PER_STRATEGY),
+        ai_eval_hashes: DEFAULT_AI_EVAL_HASHES,
+        online: !args.offline,
+        seed: args.seed,
+        threads,
+        timeout_secs: args.timeout_secs.clamp(2, 30),
+    };
+
+    println!("==========================================================================");
+    println!("  SWARM SORT v3.0.0 — Live Bitcoin Mainnet Full 64-Round Mining & Audit");
+    println!("  (100% Pure Safe Rust | #![forbid(unsafe_code)] | Zero External Crates)");
+    println!("==========================================================================");
+    println!(
+        "  Config : live_hashes={} | stat_hashes={} | online={} | threads={} | seed={}",
+        cfg.live_hashes_budget, cfg.stat_hashes_per_strategy, cfg.online, cfg.threads, cfg.seed
+    );
+    println!("--------------------------------------------------------------------------");
+
+    let rep = run_live_mainnet_mining_benchmark(&cfg)?;
+
+    println!(
+        "  [1. Live Mainnet Template & Wallet Payout]\n    Source       : {} (fetched_live={})",
+        rep.template.source, rep.template.fetched_live
+    );
+    println!(
+        "    Height       : #{} | Subsidy: {:.8} BTC ({} sats) | Mempool Txids: {}",
+        rep.template.height,
+        rep.template.coinbase_value_sats as f64 / 1e8,
+        rep.template.coinbase_value_sats,
+        rep.template.mempool_txids_included
+    );
+    println!("    Prev Hash    : {}", rep.template.prev_hash_display);
+    println!(
+        "    Target       : nBits=0x{:08x} | Mainnet Diff={:.2} | E[hashes/block]={:.4e}",
+        rep.template.bits, rep.template.mainnet_difficulty, rep.template.expected_hashes_to_block
+    );
+    println!(
+        "    Wallet       : {} ({}/{}){}",
+        rep.template.wallet.address,
+        rep.template.wallet.kind,
+        rep.template.wallet.network,
+        if rep.is_default_benchmark_wallet {
+            " [default benchmark address]"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "    scriptPubKey : {}",
+        rep.template.wallet.script_pubkey_hex()
+    );
+    println!(
+        "    Hist Verify  : {}/{} canonical Mainnet blocks (#0, #170, #210k, #840k) verified",
+        rep.historical_verification.verified_count, rep.historical_verification.total_count
+    );
+
+    println!("\n  [2. Live Mainnet Full 64-Round SHA-256d Mining Session]");
+    println!(
+        "    Executed     : {} hashes in {:.2} ms -> {} ({:.2} ns/hash)",
+        rep.live_hashes_executed,
+        rep.live_elapsed_ms,
+        rep.live_formatted_hashrate,
+        rep.live_ns_per_hash
+    );
+    println!(
+        "    Rolled Space : extraNonce2={} slices | BIP-320 nVersion={} variants",
+        rep.extra_nonce2_slices_tested, rep.bip320_versions_tested
+    );
+    println!(
+        "    Energy       : {:.3e} J/H ({:.2} nJ/H, {:.4} J/MH, {:.2} kH/J) via {}",
+        rep.live_energy.joules_per_hash,
+        rep.live_energy.nanojoules_per_hash,
+        rep.live_energy.joules_per_mh,
+        rep.live_energy.kh_per_joule,
+        rep.live_energy.energy_source
+    );
+    println!(
+        "    Best Hash    : {} (lz={}b, nonce={}, extraNonce2={}, ver=0x{:08x}, meets_target={})",
+        rep.best_live_hash.hash_hex,
+        rep.best_live_hash.leading_zero_bits,
+        rep.best_live_hash.nonce,
+        rep.best_live_hash.extra_nonce2,
+        rep.best_live_hash.version,
+        rep.best_live_hash.meets_mainnet_target
+    );
+    if let Some(ref st) = rep.rpc_submission_status {
+        println!("    RPC Submit   : {st}");
+    }
+    println!("    Share Buckets (Observed vs N * 2^-k):");
+    for sb in &rep.share_buckets {
+        println!(
+            "      lz >= {:>2}b : obs={:>7} | exp={:>9.2} | obs/exp={:.4} | z={:+.3}",
+            sb.leading_zero_bits,
+            sb.observed_count,
+            sb.expected_count,
+            sb.ratio_obs_to_exp,
+            sb.z_score
+        );
+    }
+
+    println!("\n  [3. 6-Strategy Statistical Hypothesis Test vs. Conventional Sequential Brute-Force]");
+    println!(
+        "    {:<32} | {:>8} | {:>6} | {:>7} | {:>6} | {:>9} | {:>6} | {:>12} | {:>6}",
+        "Strategy", "Hashes", ">=8b", "z-stat", "p-val", "Chi2(df)", "Beats?", "Hashrate", "AI%"
+    );
+    println!("    -----------------------------------------------------------------------------------------------------------");
+    for st in &rep.strategy_tests {
+        println!(
+            "    {:<32} | {:>8} | {:>6} | {:>+7.3} | {:>6.4} | {:>5.2}({}) | {:>6} | {:>12} | {:>5.1}%",
+            st.name,
+            st.hashes_tested,
+            st.shares_8bit,
+            st.z_statistic,
+            st.p_value_two_tailed,
+            st.chi_squared_stat,
+            st.chi_squared_df,
+            if st.statistically_significant_improvement { "YES" } else { "NO" },
+            st.formatted_hashrate,
+            st.ai_overhead_pct
+        );
+    }
+
+    println!("\n  [4. Actual Hashrate, Energy & CPU / GPU / ASIC Reference Comparison]");
+    println!(
+        "    {:<40} | {:<13} | {:>12} | {:>9} | {:>8} | {:>6} | {:>11}",
+        "Engine / Hardware", "Origin", "Hashrate", "nJ/H", "kH/J", "AI%", "ETA (yrs)"
+    );
+    println!("    ---------------------------------------------------------------------------------------------------------------");
+    for row in &rep.hardware_comparison {
+        println!(
+            "    {:<40} | {:<13} | {:>12} | {:>9.3} | {:>8.2} | {:>5.1}% | {:>11.3e}",
+            row.label,
+            if row.is_measured_local { "Measured (VM)" } else { "Published Ref" },
+            row.formatted_hashrate,
+            row.nanojoules_per_hash,
+            row.kh_per_joule,
+            row.ai_overhead_pct,
+            row.expected_mainnet_block_eta_years
+        );
+    }
+
+    println!("\n  [5. Honest Scientific Verdict & Cryptographic Limitations]");
+    println!("    - {}", rep.scientific_verdict);
+    println!("    - Total Runtime : {:.1} ms", rep.total_elapsed_ms);
+
+    let json_path = args
+        .export_path
+        .clone()
+        .unwrap_or_else(|| format!("{}/btc_live_mainnet_report.json", args.out_dir));
+    let md_path = format!("{}/btc_live_mainnet_report.md", args.out_dir);
+    write_artifact_file(&json_path, &rep.to_json(), "live Bitcoin Mainnet JSON report");
+    write_artifact_file(&md_path, &rep.to_markdown(), "live Bitcoin Mainnet Markdown report");
     println!("==========================================================================");
     Ok(())
 }
@@ -2962,13 +3362,21 @@ fn main() {
         CommandMode::KaggleStatus => run_kaggle_status_cmd(&args),
         CommandMode::KagglePull => run_kaggle_pull_cmd(&args),
         CommandMode::KaggleBuild => {
+            if args.btc_wallet.is_some()
+                || args.btc_rpc_url.is_some()
+                || args.stratum_url.is_some()
+            {
+                return fail_exit(
+                    "Bitcoin mainnet/wallet/RPC/Stratum workloads are strictly local-only and never pushed to Kaggle — run `swarm-sort btc-mainnet` or `swarm-sort evolve` locally instead.",
+                );
+            }
             let req = args
                 .request
                 .as_deref()
                 .unwrap_or("build a GPU-accelerated sparse MoE classifier on Kaggle");
             if is_btc_pow_request(req) || is_autonomous_evolution_request(req) {
                 return fail_exit(
-                    "Bitcoin PoW / autonomous recursive evolution workloads are strictly local-only and never pushed to Kaggle — run `swarm-sort evolve` or `swarm-sort btc-pow` locally instead.",
+                    "Bitcoin PoW / autonomous recursive evolution workloads are strictly local-only and never pushed to Kaggle — run `swarm-sort evolve`, `swarm-sort btc-mainnet`, or `swarm-sort btc-pow` locally instead.",
                 );
             }
             let dossier = if args.live_research {
@@ -2983,6 +3391,7 @@ fn main() {
         }
         CommandMode::Evolve => run_autonomous_evolve_v2_cmd(&args, &pool),
         CommandMode::EvolveV1 => run_autonomous_evolve_v1_cmd(&args, &pool),
+        CommandMode::BtcMainnet => run_btc_mainnet_cmd(&args),
         CommandMode::BtcBench => run_btc_bench_cmd(&args),
         CommandMode::BtcPow => run_btc_pow_cmd(None, None, &args, &pool),
         CommandMode::BtcEvolve => run_btc_evolve_cmd(None, &args, &pool),

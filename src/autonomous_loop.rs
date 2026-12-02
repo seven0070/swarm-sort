@@ -793,6 +793,7 @@ fn run_autonomous_evolution_with_suite(
                 eval_full64_diff_bits: 7,
                 seed: gen_seed,
             })
+            .with_fixed_full64_hps(if cfg!(test) { Some(500_000.0) } else { None })
             .evolve_continuing(
                 None,
                 &btc_model,
@@ -1618,6 +1619,7 @@ fn run_autonomous_evolution_with_suite(
                     eval_full64_diff_bits: 7,
                     seed: gen_seed ^ 0x4004,
                 })
+                .with_fixed_full64_hps(if cfg!(test) { Some(500_000.0) } else { None })
                 .evolve_continuing(
                     Some(champs.shinka_archive.clone()),
                     &champs.btc_model,

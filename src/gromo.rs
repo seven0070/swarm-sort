@@ -62,6 +62,7 @@ pub struct GroMoGrowthStep {
     pub val_acc_after: f64,
     pub accepted: bool,
     pub reason: String,
+    pub train_steps_executed: usize,
 }
 
 /// Summary of an autonomous multi-step GroMo growth run.
@@ -477,6 +478,7 @@ pub fn gromo_grow_layer(
         val_acc_after: val_before.accuracy,
         accepted: false,
         reason,
+        train_steps_executed: 0,
     };
 
     if new_neurons == 0 || layer_idx >= model.num_hidden_layers() || samples.is_empty() {
@@ -487,6 +489,7 @@ pub fn gromo_grow_layer(
         Ok(b) => b,
         Err(e) => return fail_step(e),
     };
+    let mut train_steps_executed = 1usize; // 1 full bottleneck gradient pass
 
     let (u_vecs, s_vals, v_vecs) = top_k_svd(
         &bottleneck.matrix,
@@ -497,6 +500,7 @@ pub fn gromo_grow_layer(
     if u_vecs.is_empty() || v_vecs.is_empty() {
         return GroMoGrowthStep {
             bottleneck_norm: bottleneck.bottleneck_norm,
+            train_steps_executed,
             ..fail_step("bottleneck matrix has zero numerical rank".to_string())
         };
     }
@@ -540,6 +544,7 @@ pub fn gromo_grow_layer(
         return GroMoGrowthStep {
             bottleneck_norm: bottleneck.bottleneck_norm,
             singular_values: s_vals,
+            train_steps_executed,
             ..fail_step("all gamma line-search expansions failed capacity/finiteness guard".to_string())
         };
     };
@@ -555,6 +560,7 @@ pub fn gromo_grow_layer(
 
     for _round in 0..5 {
         grown.train_adam(samples, 5, None);
+        train_steps_executed = train_steps_executed.saturating_add(5);
         if !outputs_are_finite(&grown, eval_val) {
             break;
         }
@@ -614,6 +620,7 @@ pub fn gromo_grow_layer(
                 val_before.accuracy * 100.0,
                 best_refined_val.accuracy * 100.0
             ),
+            train_steps_executed,
         }
     } else {
         // Clean rollback to pre-growth model snapshot.
@@ -641,6 +648,7 @@ pub fn gromo_grow_layer(
                 best_refined_val.accuracy * 100.0,
                 best_refined_val.loss
             ),
+            train_steps_executed,
         }
     }
 }
@@ -793,6 +801,7 @@ mod tests {
             step.svd_init_train_loss
         );
         assert!(step.accepted, "expected GroMo growth on narrow R=4 model to pass Tier-0 gate: {}", step.reason);
+        assert_eq!(step.train_steps_executed, 26, "expected 1 bottleneck pass + 25 Adam refinement steps");
         assert!(model.param_count() > params_before);
         assert_eq!(model.layers[0].out_dim, 6);
 

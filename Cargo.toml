@@ -1,8 +1,8 @@
 [package]
 name = "swarm-sort"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
-description = "Production Autonomous Continuously Evolving Pure-Rust AI Model-Building System (v2.0.0 Zero-Hardcoding Procedural Evolution, Symbolic Learning Algorithm Discovery, Dynamic Evolutionary Operator Synthesis, SHA-256 Chaos Failure Recovery, Blind Unseen Transfer & Mainnet-Compatible Full 64-Round Bitcoin SHA-256d Architecture Shootout)"
+description = "Engine-Level Recursive Self-Improvement & Live Mainnet Pure-Rust AI System (v3.0.0 Open-Ended ExprProgram Evolution, Sandboxed rustc Self-Modification, 4-Domain Unfamiliar Continual Learning, Compute-Matched 8-Task Blind Unseen Transfer, SHA-256 Chaos Failure Recovery & Live Bitcoin Mainnet Mining with Statistical Hypothesis Testing)"
 
 [profile.release]
 opt-level = 3

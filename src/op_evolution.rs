@@ -334,6 +334,7 @@ pub struct OperatorExecutionResult {
     pub elapsed_ms: f64,
     pub param_delta: isize,
     pub applied_ops: usize,
+    pub actual_train_steps: usize,
 }
 
 /// Executes every [`AtomicOp`] in `op` sequentially on a cloned `base` model.
@@ -351,6 +352,7 @@ pub fn execute_operator(
     let base_params = base.param_count();
     let mut cand = base.clone();
     let mut applied_ops = 0usize;
+    let mut actual_train_steps = 0usize;
     let mut algo_used_id = algo_lib.best_algorithm().id;
     let scale = if step_scale.is_finite() {
         step_scale.clamp(0.25, 2.5)
@@ -377,6 +379,8 @@ pub fn execute_operator(
                             train_samples,
                             inner_val,
                         );
+                        actual_train_steps =
+                            actual_train_steps.saturating_add(g_res.train_steps_executed);
                         if g_res.accepted {
                             cand.push_lineage(format!(
                                 "op_gromo(L{layer_idx},+{})",
@@ -538,6 +542,7 @@ pub fn execute_operator(
                 let eff_steps = ((steps as f64) * scale).round().clamp(4.0, 80.0) as usize;
                 let train_seed = rng.next_u64();
                 train_model_with_algorithm(&mut cand, train_samples, eff_steps, &algo, None, train_seed);
+                actual_train_steps = actual_train_steps.saturating_add(eff_steps);
                 algo_used_id = algo.id;
                 cand.push_lineage(format!("op_train(algo={},steps={eff_steps})", algo.id));
                 true
@@ -568,6 +573,7 @@ pub fn execute_operator(
         elapsed_ms,
         param_delta,
         applied_ops,
+        actual_train_steps,
     }
 }
 
